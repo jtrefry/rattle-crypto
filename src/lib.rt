@@ -1,0 +1,37 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, and constant-time comparison.
+//!
+//! Ported from RustCrypto's `sha2`, `hmac`, and `pbkdf2` (MIT or Apache-2.0;
+//! see NOTICE) and tested against NIST CAVP, RFC 4231, and RFC 7914 vectors.
+//!
+//! Security notes:
+//!
+//! - The hash and MAC use no table lookups or branches on secret data.
+//! - `ct_eq` and `HmacSha256::verify` read every byte, but Rattle's threat
+//!   model leaves timing out of scope, so constant time is a best effort.
+//! - Secret buffers are wiped when done, also on a best-effort basis: Rattle
+//!   has no volatile writes.
+//! - Not audited.
+
+#![dialect(Rust)]
+
+mod ct;
+mod error;
+mod hmac;
+mod pbkdf2;
+mod sha256;
+mod wipe;
+
+#[cfg(test)]
+mod test_util;
+#[cfg(test)]
+mod vectors;
+
+pub use ct::ct_eq;
+pub use error::Error;
+pub use hmac::{hmac_sha256, HmacSha256};
+pub use pbkdf2::pbkdf2_sha256;
+pub use sha256::{sha256, Sha256, BLOCK_LEN, DIGEST_LEN};
+pub use wipe::zeroize;

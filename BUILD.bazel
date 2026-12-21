@@ -1,0 +1,16 @@
+# Copyright 2026 James Trefry
+# SPDX-License-Identifier: MIT
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Proved: the compiler checks every function's proof before it builds.
+rattle_library(
+    name = "crypto",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "crypto_test",
+    size = "medium",
+    crate = ":crypto",
+)

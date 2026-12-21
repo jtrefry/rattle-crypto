@@ -1,0 +1,50 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Comparison whose time does not depend on where inputs differ.
+
+use std::hint::black_box;
+
+/// True when `left` and `right` hold the same bytes.
+///
+/// Slices of different lengths return `false` at once, so the length is not
+/// secret. For equal lengths every byte is read, and `black_box` keeps the
+/// optimizer from stopping at the first difference. Rattle's threat model
+/// leaves timing out of scope, so this is a best effort, not a proof.
+pub fn ct_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for index in 0..left.len() {
+        diff = black_box(diff | (left[index] ^ right[index]));
+    }
+    black_box(diff) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_and_unequal() {
+        assert!(ct_eq(b"", b""));
+        assert!(ct_eq(b"secret", b"secret"));
+        assert!(!ct_eq(b"secret", b"secreT"));
+        assert!(!ct_eq(b"Secret", b"secret"));
+        assert!(!ct_eq(b"secret", b"secre"));
+        assert!(!ct_eq(b"", b"x"));
+    }
+
+    #[test]
+    fn every_single_bit_flip_is_caught() {
+        let base = [0x5au8; 40];
+        for index in 0..base.len() {
+            for bit in 0..8 {
+                let mut other = base;
+                other[index] ^= 1 << bit;
+                assert!(!ct_eq(&base, &other));
+            }
+        }
+    }
+}
