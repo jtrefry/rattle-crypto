@@ -1,0 +1,29 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Hex helpers for tests.
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub(crate) fn from_hex(text: &str) -> Vec<u8> {
+    assert!(text.len() % 2 == 0, "odd hex length");
+    let digit = |c: u8| -> u8 {
+        match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            _ => panic!("bad hex digit"),
+        }
+    };
+    let bytes = text.as_bytes();
+    (0..bytes.len() / 2)
+        .map(|index| (digit(bytes[index * 2]) << 4) | digit(bytes[index * 2 + 1]))
+        .collect()
+}

@@ -1,0 +1,77 @@
+# rattle-crypto
+
+SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, and constant-time comparison for [Rattle](https://github.com/anthropics/rattle).
+
+This library is part of [Rattle Tiny API](https://github.com/jtrefry/rattle-tiny-api). `rattle-postgres` uses it for SCRAM sign-in and `rattle-axum` for Bearer key checks. Goals, architecture, and coding patterns live in that repository:
+
+- [Architecture](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/README.md)
+- [Coding patterns](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/patterns.md)
+- [Library plan](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/plans/libraries.md)
+
+The code is ported from RustCrypto's [`sha2`](https://github.com/RustCrypto/hashes), [`hmac`](https://github.com/RustCrypto/MACs), and [`pbkdf2`](https://github.com/RustCrypto/password-hashes) crates, under their MIT license. See [NOTICE](NOTICE).
+
+## Public API
+
+- `sha256(data)`, and `Sha256` with `new`, `update`, and `finalize` for streaming
+- `hmac_sha256(key, data)`, and `HmacSha256` with `new`, `update`, `finalize`, and `verify`
+- `pbkdf2_sha256(password, salt, rounds, out)`, which returns `Error` for zero rounds or an output length outside RFC 8018's range
+- `ct_eq(left, right)`
+- `zeroize(bytes)`, for callers' own secret buffers
+- `DIGEST_LEN` (32) and `BLOCK_LEN` (64)
+
+```rust
+let tag = crypto::hmac_sha256(b"key", b"message");
+
+let mut mac = crypto::HmacSha256::new(b"key");
+mac.update(b"message");
+assert!(mac.verify(&tag));
+
+let mut key = [0u8; 32];
+crypto::pbkdf2_sha256(b"password", b"salt", 600_000, &mut key)?;
+```
+
+## Security
+
+Read this before you depend on it.
+
+- **Not audited.** No outside party has reviewed this code.
+- **Proved safe, tested correct.** Rattle proves the library is memory safe. It does not prove the output matches FIPS 180-4. That rests on the tests below.
+- **Timing.** The hash and MAC do no table lookups and no branches on secret data. `ct_eq` and `HmacSha256::verify` read every byte and pass the running result through `black_box`. Rattle's threat model leaves timing side channels out of scope, so this is a best effort. Lengths are not secret.
+- **Wiping.** Key blocks, pads, schedules, and intermediate values are zeroed when done, and hasher state is zeroed on drop. Rattle has no volatile writes, so this is also best effort. Copies the compiler makes for moves and registers are not covered.
+- **`verify` needs the full tag.** A short tag is refused, so a caller cannot be made to accept a prefix.
+- **PBKDF2 rounds.** The function takes any count of at least 1, since protocols such as SCRAM fix the count. For stored passwords, pick a high one: OWASP suggests 600,000 for PBKDF2-HMAC-SHA-256.
+- **Messages under 2^64 bits.** That is FIPS 180-4's limit.
+
+## Tests
+
+- NIST CAVP `SHA256ShortMsg` (all 65), a sample of `SHA256LongMsg`, and all 100 `SHA256Monte` checkpoints
+- 1,000,000 bytes of `a`, fed in uneven pieces
+- Every message length from 0 to 300 bytes, and every split point around the block edges
+- RFC 4231 HMAC-SHA-256 cases 1 to 7
+- HMAC keys of 0 to 200 bytes against data of 0 to 1,000 bytes
+- RFC 7914 section 11 PBKDF2-HMAC-SHA-256, plus odd lengths and multi-block output
+- `verify` refusing a flipped bit, a short tag, and an empty tag
+- `ct_eq` catching every single-bit flip
+
+`scripts/fetch_vectors.sh` downloads the NIST and RFC files, checks their SHA-256 hashes, and writes `src/vectors.rt`. Each value is checked against Python's `hashlib` and `hmac` (OpenSSL) on the way, and the edge cases come from them too.
+
+`scripts/mutate.sh` plants one bug at a time, such as a wrong round constant, rotation, pad byte, padding edge, block index, or comparison, and requires the tests to catch each one.
+
+## Clone
+
+Develop on x86-64 Linux. Sibling clones under one parent folder are the local Bazel layout:
+
+```
+git clone https://github.com/anthropics/rattle.git
+git clone https://github.com/jtrefry/rattle-crypto.git
+git clone https://github.com/jtrefry/rattle-tiny-api.git
+```
+
+`MODULE.bazel` points `rattle` at `../rattle/rattle`.
+
+## Build and test
+
+```
+bazel test //:crypto_test
+scripts/mutate.sh
+```

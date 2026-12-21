@@ -1,0 +1,11 @@
+# Copyright 2026 James Trefry
+# SPDX-License-Identifier: MIT
+
+module(name = "rattle_crypto")
+
+bazel_dep(name = "rattle")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

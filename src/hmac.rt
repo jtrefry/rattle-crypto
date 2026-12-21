@@ -1,0 +1,151 @@
+// Copyright 2026 James Trefry
+// Portions copyright The RustCrypto Project Developers (hmac 0.12.1).
+// SPDX-License-Identifier: MIT
+
+//! HMAC-SHA-256 (RFC 2104, FIPS 198-1).
+//!
+//! As in RustCrypto's `hmac`, a key longer than the block is hashed first, a
+//! shorter one is padded with zeros, and the inner and outer hashers are
+//! keyed once in `new`. Cloning a keyed `HmacSha256` therefore skips the two
+//! key blocks, which PBKDF2 relies on for speed.
+
+use crate::ct::ct_eq;
+use crate::sha256::{sha256, Sha256, BLOCK_LEN, DIGEST_LEN};
+use crate::wipe::wipe_bytes;
+
+const IPAD: u8 = 0x36;
+const OPAD: u8 = 0x5c;
+
+/// HMAC-SHA-256 of `data` under `key`.
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; DIGEST_LEN] {
+    let mut mac = HmacSha256::new(key);
+    mac.update(data);
+    mac.finalize()
+}
+
+/// A streaming HMAC-SHA-256. Any key length is valid.
+#[derive(Clone)]
+pub struct HmacSha256 {
+    inner: Sha256,
+    outer: Sha256,
+}
+
+impl HmacSha256 {
+    pub fn new(key: &[u8]) -> HmacSha256 {
+        let mut block = [0u8; BLOCK_LEN];
+        if key.len() > BLOCK_LEN {
+            let mut digest = sha256(key);
+            block[..DIGEST_LEN].copy_from_slice(&digest);
+            wipe_bytes(&mut digest);
+        } else {
+            block[..key.len()].copy_from_slice(key);
+        }
+        let mut pad = [0u8; BLOCK_LEN];
+        for index in 0..BLOCK_LEN {
+            pad[index] = block[index] ^ IPAD;
+        }
+        let mut inner = Sha256::new();
+        inner.update(&pad);
+        for index in 0..BLOCK_LEN {
+            pad[index] = block[index] ^ OPAD;
+        }
+        let mut outer = Sha256::new();
+        outer.update(&pad);
+        wipe_bytes(&mut pad);
+        wipe_bytes(&mut block);
+        HmacSha256 { inner, outer }
+    }
+
+    /// Add `data` to the message.
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    /// Finish and return the tag.
+    pub fn finalize(self) -> [u8; DIGEST_LEN] {
+        let HmacSha256 { inner, mut outer } = self;
+        let mut inner_digest = inner.finalize();
+        outer.update(&inner_digest);
+        wipe_bytes(&mut inner_digest);
+        outer.finalize()
+    }
+
+    /// Finish and check `tag` in time that depends only on its length. A tag
+    /// that is not the full 32 bytes is refused, so a caller cannot be tricked
+    /// into accepting a short prefix.
+    pub fn verify(self, tag: &[u8]) -> bool {
+        let mut mac = self.finalize();
+        let ok = ct_eq(&mac, tag);
+        wipe_bytes(&mut mac);
+        ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{from_hex, hex};
+    use crate::vectors::{HMAC_EDGE, RFC4231};
+
+    #[test]
+    fn rfc4231_cases() {
+        for (key, data, tag) in RFC4231.iter() {
+            let full = hex(&hmac_sha256(&from_hex(key), &from_hex(data)));
+            // Case 5 lists a 128-bit truncation; the rest list all 256 bits.
+            assert!(tag.len() == 64 || tag.len() == 32);
+            assert_eq!(&full[..tag.len()], *tag);
+        }
+    }
+
+    fn pattern(len: usize, step: usize) -> Vec<u8> {
+        (0..len).map(|index| ((index * step + len) & 0xff) as u8).collect()
+    }
+
+    #[test]
+    fn key_and_data_lengths_around_the_block() {
+        for (key_len, data_len, tag) in HMAC_EDGE.iter() {
+            let key = pattern(*key_len, 7);
+            let data = pattern(*data_len, 13);
+            assert_eq!(hex(&hmac_sha256(&key, &data)), *tag);
+        }
+    }
+
+    #[test]
+    fn streaming_matches_one_shot() {
+        let key = pattern(80, 7);
+        let data = pattern(150, 13);
+        let whole = hmac_sha256(&key, &data);
+        for cut in [0usize, 1, 63, 64, 65, 149, 150].iter() {
+            let mut mac = HmacSha256::new(&key);
+            mac.update(&data[..*cut]);
+            mac.update(&data[*cut..]);
+            assert_eq!(mac.finalize(), whole);
+        }
+    }
+
+    #[test]
+    fn verify_accepts_only_the_full_tag() {
+        let (key, data, tag) = RFC4231[0];
+        let tag = from_hex(tag);
+        assert!(HmacSha256::new(&from_hex(key)).clone_with(&from_hex(data)).verify(&tag));
+        let mut wrong = tag.clone();
+        wrong[31] ^= 1;
+        assert!(!HmacSha256::new(&from_hex(key)).clone_with(&from_hex(data)).verify(&wrong));
+        assert!(!HmacSha256::new(&from_hex(key)).clone_with(&from_hex(data)).verify(&tag[..16]));
+        assert!(!HmacSha256::new(&from_hex(key)).clone_with(&from_hex(data)).verify(&[]));
+    }
+
+    #[test]
+    fn a_long_key_equals_its_digest_as_key() {
+        let key = pattern(100, 7);
+        assert_eq!(hmac_sha256(&key, b"m"), hmac_sha256(&sha256(&key), b"m"));
+    }
+
+    impl HmacSha256 {
+        fn clone_with(&self, data: &[u8]) -> HmacSha256 {
+            let mut mac = self.clone();
+            mac.update(data);
+            mac
+        }
+    }
+}

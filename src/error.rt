@@ -1,0 +1,22 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+use std::fmt;
+
+/// Why a key derivation was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// PBKDF2 needs at least one round.
+    ZeroRounds,
+    /// PBKDF2 output must be 1 to `(2^32 - 1) * 32` bytes.
+    OutputLength,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::ZeroRounds => f.write_str("PBKDF2 rounds must be at least 1"),
+            Error::OutputLength => f.write_str("PBKDF2 output length is out of range"),
+        }
+    }
+}

@@ -1,0 +1,90 @@
+// Copyright 2026 James Trefry
+// Portions copyright The RustCrypto Project Developers (pbkdf2 0.12.2).
+// SPDX-License-Identifier: MIT
+
+//! PBKDF2 with HMAC-SHA-256 (RFC 8018 section 5.2).
+//!
+//! As in RustCrypto's `pbkdf2`, the password is keyed into HMAC once, and
+//! each output block is `U_1 ^ U_2 ^ ... ^ U_c`, with `U_1` over the salt
+//! and the block's 1-based index.
+
+use crate::error::Error;
+use crate::hmac::HmacSha256;
+use crate::sha256::DIGEST_LEN;
+use crate::wipe::wipe_bytes;
+
+/// Fill `out` with PBKDF2-HMAC-SHA-256 of `password` and `salt`.
+///
+/// `rounds` must be at least 1, and `out` must hold 1 to `(2^32 - 1) * 32`
+/// bytes, as RFC 8018 requires. Pick `rounds` for the use: stored passwords
+/// call for hundreds of thousands. This function sets no floor of its own,
+/// since protocols such as SCRAM fix the count.
+pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8]) -> Result<(), Error> {
+    if rounds == 0 {
+        return Err(Error::ZeroRounds);
+    }
+    if out.is_empty() || out.len() as u64 > u32::MAX as u64 * DIGEST_LEN as u64 {
+        return Err(Error::OutputLength);
+    }
+    let prf = HmacSha256::new(password);
+    let mut index: u32 = 0;
+    for chunk in out.chunks_mut(DIGEST_LEN) {
+        // The length check above keeps this below 2^32.
+        index += 1;
+        let mut first = prf.clone();
+        first.update(salt);
+        first.update(&index.to_be_bytes());
+        let mut u = first.finalize();
+        let mut t = u;
+        for _ in 1..rounds {
+            let mut next = prf.clone();
+            next.update(&u);
+            u = next.finalize();
+            for byte in 0..DIGEST_LEN {
+                t[byte] ^= u[byte];
+            }
+        }
+        chunk.copy_from_slice(&t[..chunk.len()]);
+        wipe_bytes(&mut u);
+        wipe_bytes(&mut t);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::hex;
+    use crate::vectors::PBKDF2;
+
+    #[test]
+    fn rfc7914_and_reference_cases() {
+        for (password, salt, rounds, len, expected) in PBKDF2.iter() {
+            let mut out = vec![0u8; *len];
+            pbkdf2_sha256(password.as_bytes(), salt.as_bytes(), *rounds, &mut out).unwrap();
+            assert_eq!(hex(&out), *expected);
+        }
+    }
+
+    #[test]
+    fn zero_rounds_is_refused() {
+        let mut out = [0u8; 32];
+        assert_eq!(pbkdf2_sha256(b"p", b"s", 0, &mut out), Err(Error::ZeroRounds));
+        assert_eq!(out, [0u8; 32]);
+    }
+
+    #[test]
+    fn empty_output_is_refused() {
+        let mut out: [u8; 0] = [];
+        assert_eq!(pbkdf2_sha256(b"p", b"s", 1, &mut out), Err(Error::OutputLength));
+    }
+
+    #[test]
+    fn a_shorter_output_is_a_prefix_of_a_longer_one() {
+        let mut long = [0u8; 70];
+        let mut short = [0u8; 40];
+        pbkdf2_sha256(b"p", b"s", 3, &mut long).unwrap();
+        pbkdf2_sha256(b"p", b"s", 3, &mut short).unwrap();
+        assert_eq!(&long[..40], &short[..]);
+    }
+}

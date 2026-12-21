@@ -1,0 +1,45 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Best-effort wiping of secret buffers.
+//!
+//! Rattle has no volatile writes, so an optimizer may in principle drop
+//! stores to memory that is never read again. Passing the buffer through
+//! `black_box` afterwards asks it to keep them. Copies that the compiler
+//! makes on its own, such as moved values and registers, are not covered.
+
+use std::hint::black_box;
+
+/// Zero `bytes` when a secret is no longer needed. Best effort: see above.
+pub fn zeroize(bytes: &mut [u8]) {
+    wipe_bytes(bytes);
+}
+
+pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        *byte = 0;
+    }
+    black_box(bytes);
+}
+
+pub(crate) fn wipe_words(words: &mut [u32]) {
+    for word in words.iter_mut() {
+        *word = 0;
+    }
+    black_box(words);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wipes_to_zero() {
+        let mut bytes = [7u8; 9];
+        let mut words = [7u32; 3];
+        zeroize(&mut bytes);
+        wipe_words(&mut words);
+        assert_eq!(bytes, [0u8; 9]);
+        assert_eq!(words, [0u32; 3]);
+    }
+}
