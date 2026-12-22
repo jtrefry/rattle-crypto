@@ -4,9 +4,11 @@
 #
 # Plant one bug at a time and require the tests to catch it. Run from the
 # repo root. Mutants build without proofs, for speed; a test failure is what
-# counts. Exits nonzero if any mutant survives or cannot be applied.
+# counts. Exits nonzero if any mutant survives or cannot be applied. JOBS
+# mutants run at once, 4 by default, each in its own folder.
 cd "$(dirname "$0")/.."
-work="../.rattle-crypto-mutant"
+base="../.rattle-crypto-mutant"
+JOBS="${JOBS:-4}"
 DC="--disk_cache=$HOME/.cache/bazel-disk"
 
 # Each mutant: file, exact text, replacement, name. Fields are separated by
@@ -61,11 +63,39 @@ mutants=(
   'wipe.rt @@ *lane = 0; @@ *lane = *lane; @@ wipe lanes'
   'wipe.rt @@ *byte = 0; @@ *byte = *byte; @@ wipe bytes'
   'wipe.rt @@ *word = 0; @@ *word = *word; @@ wipe words'
+  'sha384.rt @@ 0x428a2f98d728ae22, @@ 0x428a2f98d728ae23, @@ sha384 round constant K[0]'
+  'sha384.rt @@ 0xcbbb9d5dc1059ed8, @@ 0xcbbb9d5dc1059ed9, @@ sha384 initial state'
+  'sha384.rt @@ a.rotate_right(1) ^ @@ a.rotate_right(2) ^ @@ sha384 schedule sigma0'
+  'sha384.rt @@ (b >> 6) @@ (b >> 7) @@ sha384 schedule sigma1'
+  'sha384.rt @@ e.rotate_right(41) @@ e.rotate_right(42) @@ sha384 big sigma1'
+  'sha384.rt @@ a.rotate_right(39) @@ a.rotate_right(38) @@ sha384 big sigma0'
+  'sha384.rt @@ rest.len() < BLOCK - 16 @@ rest.len() <= BLOCK - 16 @@ sha384 padding boundary'
+  'sha384.rt @@ tail[rest.len()] = 0x80; @@ tail[rest.len()] = 0x01; @@ sha384 padding bit'
+  'sha384.rt @@ .wrapping_mul(8); @@ .wrapping_mul(1); @@ sha384 length in bits'
+  'modular.rt @@ select(mask(borrow & (extra ^ 1)), a, &less) @@ select(mask(borrow), a, &less) @@ reduce ignores the carry'
+  'modular.rt @@ ((any | any.wrapping_neg()) >> 63) ^ 1 @@ (any >> 63) ^ 1 @@ zero test'
+  'modular.rt @@ borrow = u64::from(under) | u64::from(again); @@ borrow = u64::from(under); @@ subtract borrow chain'
+  'modular.rt @@ self.m[index] & back @@ self.m[index] @@ sub adds the modulus back always'
+  'modular.rt @@ t[4] = t[5].wrapping_add(high(sum)); @@ t[4] = high(sum); @@ montgomery top carry'
+  'modular.rt @@ for index in (0..256usize).rev() { @@ for index in (0..255usize).rev() { @@ power skips the top bit'
+  'secp256k1.rt @@ subtract(&other, &s) @@ subtract(&s, &other) @@ which s is low'
+  'secp256k1.rt @@ [0x59f2815b16f81798, @@ [0x59f2815b16f81799, @@ generator x'
+  'secp256k1.rt @@ f.add(&triple(&six), &three) @@ triple(&six) @@ curve constant'
+  'secp256k1.rt @@ if below == 1 && is_zero(&value) == 0 @@ if below == 1 @@ scalar accepts zero'
+  'secp256k1.rt @@ if below == 1 && is_zero(&value) == 0 @@ if is_zero(&value) == 0 @@ scalar accepts the order'
+  'secp256k1.rt @@ if is_equal(&FIELD.mul(&root, &root), &square) == 0 { @@ if is_zero(&square) == 1 { @@ x off the curve'
+  'secp256k1.rt @@ (FIELD.leave(&root)[0] & 1) ^ u64::from(odd) @@ (FIELD.leave(&root)[0] & 1) @@ recovery bit ignored'
+  'secp256k1.rt @@ ORDER.leave(&ORDER.neg(&ORDER.mul(&z, &inverse))) @@ ORDER.leave(&ORDER.mul(&z, &inverse)) @@ recovery hash sign'
+  'secp256k1.rt @@ select(mask(low), &other, &s) @@ s @@ high s'
+  'secp256k1.rt @@ odd: (y[0] ^ low) & 1 == 1 @@ odd: y[0] & 1 == 1 @@ odd bit after negating s'
+  'secp256k1.rt @@ value: [1; 32] @@ value: [0; 32] @@ rfc6979 starting value'
+  'secp256k1.rt @@ nonces.mix(1, &seed); @@ nonces.mix(0, &seed); @@ rfc6979 second step'
+  'secp256k1.rt @@ &ORDER.leave(&z)); @@ &from_bytes(hash)); @@ rfc6979 hash is reduced'
 )
 
-pass=0
-fail=0
-for m in "${mutants[@]}"; do
+# try_mutant FOLDER MUTANT: print one result line.
+try_mutant() {
+  local work="$1" m="$2" name
   name="${m##* @@ }"
   rm -rf "$work" && mkdir "$work"
   cp -r BUILD.bazel MODULE.bazel .bazelrc .bazelversion src "$work"/
@@ -82,23 +112,31 @@ p.write_text(text.replace(old, new))
 PY
   then
     echo "NOT APPLIED  $name"
-    fail=$((fail + 1))
-    continue
+    return
   fi
   sed -i '/^ *proved = False,$/d; s/^\(rattle_library\|rattle_test\)(/\1(\n    proved = False,/' "$work/BUILD.bazel"
   if (cd "$work" && timeout 900 bazel test //:crypto_test $DC --test_output=errors > "$work.log" 2>&1); then
     echo "SURVIVED     $name"
-    fail=$((fail + 1))
   elif grep -q "FAILED in" "$work.log"; then
     echo "caught       $name"
-    pass=$((pass + 1))
   else
     echo "BUILD ERROR  $name"
     grep -m3 "^error" "$work.log"
-    fail=$((fail + 1))
   fi
+}
+
+results=$(mktemp)
+for ((job = 0; job < JOBS; job++)); do
+  (
+    for ((at = job; at < ${#mutants[@]}; at += JOBS)); do
+      try_mutant "$base-$job" "${mutants[$at]}" | tee -a "$results"
+    done
+    (cd "$base-$job" 2> /dev/null && bazel shutdown > /dev/null 2>&1)
+    rm -rf "$base-$job" "$base-$job.log"
+  ) &
 done
-(cd "$work" && bazel shutdown > /dev/null 2>&1)
-rm -rf "$work" "$work.log"
-echo "caught $pass, not caught $fail"
-[ "$fail" -eq 0 ]
+wait
+pass=$(grep -c "^caught " "$results")
+rm -f "$results"
+echo "caught $pass of ${#mutants[@]}"
+[ "$pass" -eq "${#mutants[@]}" ]

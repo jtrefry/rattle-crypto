@@ -9,7 +9,7 @@ Every published value is re-derived with Python's hashlib/hmac (OpenSSL) so
 a parse mistake fails here, not silently in the tests. Extra edge cases that
 the standards do not cover come from the same independent reference.
 """
-import hashlib, hmac, re, sys
+import hashlib, hmac, json, re, sys
 from pathlib import Path
 
 scratch = Path(sys.argv[1])
@@ -192,6 +192,106 @@ keccak_sweep = keccak_ref(b"".join(keccak_ref(pattern(n), 0x01) for n in range(3
 sha3_sweep = keccak_ref(b"".join(hashlib.sha3_256(pattern(n)).digest() for n in range(301)), 0x01).hex()
 
 
+# SHA-384.
+sha384_cases = {}
+for kind, count, chosen in (("Short", 129, range(0, 129, 4)), ("Long", 128, [0, 1, 7, 127])):
+    found = []
+    for c in rsp(nist / ("SHA384%sMsg.rsp" % kind)):
+        msg = c["Msg"][: int(c["Len"]) // 8 * 2]
+        check(hashlib.sha384(bytes.fromhex(msg)).hexdigest() == c["MD"], "sha384 " + c["Len"])
+        found.append((msg, c["MD"]))
+    check(len(found) == count, "sha384 count")
+    sha384_cases[kind] = [found[i] for i in chosen]
+sha384_sweep = hashlib.sha384(b"".join(hashlib.sha384(pattern(n)).digest() for n in range(301))).hexdigest()
+
+
+# ECDSA on secp256k1. This plain reference signs with RFC 6979 nonces. It is
+# checked against a widely published signature before it makes any vector.
+P = 2**256 - 2**32 - 977
+N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+     0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+
+def ec_add(a, b):
+    if a is None or b is None:
+        return a or b
+    if a[0] == b[0]:
+        if (a[1] + b[1]) % P == 0:
+            return None
+        k = 3 * a[0] * a[0] * pow(2 * a[1], -1, P) % P
+    else:
+        k = (b[1] - a[1]) * pow(b[0] - a[0], -1, P) % P
+    x = (k * k - a[0] - b[0]) % P
+    return x, (k * (a[0] - x) - a[1]) % P
+
+
+def ec_mul(k, point):
+    out = None
+    while k:
+        if k & 1:
+            out = ec_add(out, point)
+        point = ec_add(point, point)
+        k >>= 1
+    return out
+
+
+def ec_sign(d, digest):
+    z = int.from_bytes(digest, "big") % N
+    seed = d.to_bytes(32, "big") + z.to_bytes(32, "big")
+    k, v = bytes(32), b"\x01" * 32
+    for step in (b"\x00", b"\x01"):
+        k = hmac.new(k, v + step + seed, "sha256").digest()
+        v = hmac.new(k, v, "sha256").digest()
+    v = hmac.new(k, v, "sha256").digest()
+    nonce = int.from_bytes(v, "big")
+    check(0 < nonce < N, "nonce range")
+    x, y = ec_mul(nonce, G)
+    check(x < N, "r range")
+    s = pow(nonce, -1, N) * (z + x * d) % N
+    odd = y & 1
+    if s > N // 2:
+        s, odd = N - s, odd ^ 1
+    return (x.to_bytes(32, "big") + s.to_bytes(32, "big")).hex(), odd
+
+
+check(ec_sign(1, hashlib.sha256(b"Satoshi Nakamoto").digest())[0] ==
+      "934b1ea10a4b3c1757e2b0c017d0b6143ce3c9a7e6a4a49860d7a6ab210ee3d8"
+      "2442ce9d2b916064108014783e923ec36b49743e2ffa1c4496f01a512aafd9e5", "published rfc6979 signature")
+ecdsa_sign = []
+digests = [b"\x00" * 32, b"\xff" * 32, N.to_bytes(32, "big"), (N - 1).to_bytes(32, "big")]
+keys = [1, 2, N - 1, N // 2, 2**128, 2**255 + 19]
+for i in range(24):
+    d = keys[i] if i < len(keys) else int.from_bytes(hashlib.sha256(b"key %d" % i).digest(), "big") % N
+    digest = digests[i % 6] if i % 6 < 4 else hashlib.sha256(b"message %d" % i).digest()
+    x, y = ec_mul(d, G)
+    signature, odd = ec_sign(d, digest)
+    ecdsa_sign.append((d.to_bytes(32, "big").hex(), digest.hex(),
+                       (x.to_bytes(32, "big") + y.to_bytes(32, "big")).hex(), signature, odd))
+check({odd for *_, odd in ecdsa_sign} == {0, 1}, "both recovery bits")
+
+# Wycheproof's 64-byte signatures. A valid one must recover to its key with
+# one of the two recovery bits, and an invalid one with neither. Left out: a
+# signature whose nonce point has `x >= N`, which Ethereum cannot express.
+wycheproof = []
+for group in json.loads((scratch / "wycheproof.json").read_text())["testGroups"]:
+    public = group["publicKey"]["uncompressed"]
+    check(public.startswith("04") and len(public) == 130, "wycheproof key")
+    for t in group["tests"]:
+        valid = t["result"] == "valid"
+        if valid:
+            r, s = int(t["sig"][:64], 16), int(t["sig"][64:], 16)
+            z = int.from_bytes(hashlib.sha256(bytes.fromhex(t["msg"])).digest(), "big")
+            q = (int(public[2:66], 16), int(public[66:], 16))
+            w = pow(s, -1, N)
+            point = ec_add(ec_mul(z * w % N, G), ec_mul(r * w % N, q))
+            check(point is not None and point[0] % N == r, "wycheproof %d" % t["tcId"])
+            if point[0] >= N:
+                continue
+        wycheproof.append((public[2:], t["msg"], t["sig"], valid))
+check(len(wycheproof) > 200, "wycheproof count")
+
+
 def lit(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\0", "\\0") + '"'
 
@@ -273,5 +373,29 @@ w("/// Keccak-256 over the Keccak-256 digests of the 0 to 300 byte pattern")
 w("/// messages, and over their SHA3-256 digests.")
 w("pub(crate) const KECCAK256_SWEEP: &str = %s;" % lit(keccak_sweep))
 w("pub(crate) const SHA3_256_SWEEP: &str = %s;" % lit(sha3_sweep))
+w("")
+w("/// A sample of NIST SHA384ShortMsg.rsp and SHA384LongMsg.rsp.")
+for name, rows in (("SHORT", sha384_cases["Short"]), ("LONG", sha384_cases["Long"])):
+    w("pub(crate) const SHA384_%s_MSG: [(&str, &str); %d] = [" % (name, len(rows)))
+    for m, d in rows:
+        w("    (%s, %s)," % (lit(m), lit(d)))
+    w("];")
+w("")
+w("/// SHA-384 over the SHA-384 digests of the 0 to 300 byte pattern messages.")
+w("pub(crate) const SHA384_SWEEP: &str = %s;" % lit(sha384_sweep))
+w("")
+w("/// secp256k1 private key, hash, public key, signature, and odd bit, from the")
+w("/// script's reference signer.")
+w("pub(crate) const ECDSA_SIGN: [(&str, &str, &str, &str, bool); %d] = [" % len(ecdsa_sign))
+for d, z, q, sig, odd in ecdsa_sign:
+    w("    (%s, %s, %s, %s, %s)," % (lit(d), lit(z), lit(q), lit(sig), "true" if odd else "false"))
+w("];")
+w("")
+w("/// Wycheproof ecdsa_secp256k1_sha256_p1363: public key, message, signature,")
+w("/// and whether it is valid.")
+w("pub(crate) const ECDSA_WYCHEPROOF: [(&str, &str, &str, bool); %d] = [" % len(wycheproof))
+for q, m, sig, valid in wycheproof:
+    w("    (%s, %s, %s, %s)," % (lit(q), lit(m), lit(sig), "true" if valid else "false"))
+w("];")
 out_path.write_text("\n".join(o) + "\n")
 print("ok", len(short), len(long_some), len(monte), len(cases), len(hm_edge), len(pb) + len(pb_edge), out_path.stat().st_size)

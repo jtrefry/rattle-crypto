@@ -1,12 +1,14 @@
 // Copyright 2026 James Trefry
 // SPDX-License-Identifier: MIT
 
-//! SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, Keccak-256, and constant-time
-//! comparison.
+//! SHA-256, SHA-384, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, Keccak-256, ECDSA on
+//! secp256k1, and constant-time comparison.
 //!
 //! Ported from RustCrypto's `sha2`, `hmac`, `pbkdf2`, `keccak`, and `sha3` (MIT
 //! or Apache-2.0; see NOTICE) and tested against NIST CAVP, RFC 4231, and
-//! RFC 7914 vectors, and SHA3-256 and Keccak-256 references.
+//! RFC 7914 vectors, and SHA3-256 and Keccak-256 references. secp256k1 is
+//! written here from SEC 1, RFC 6979, and Renes, Costello, and Batina's
+//! formulas, and tested against Wycheproof.
 //!
 //! Security notes:
 //!
@@ -23,8 +25,11 @@ mod ct;
 mod error;
 mod hmac;
 mod keccak;
+mod modular;
 mod pbkdf2;
+mod secp256k1;
 mod sha256;
+mod sha384;
 mod wipe;
 
 #[cfg(test)]
@@ -37,5 +42,7 @@ pub use error::Error;
 pub use hmac::{hmac_sha256, HmacSha256};
 pub use keccak::{keccak256, Keccak256, KECCAK256_LEN};
 pub use pbkdf2::pbkdf2_sha256;
+pub use secp256k1::{recover_secp256k1, Signature, SigningKey};
 pub use sha256::{sha256, Sha256, BLOCK_LEN, DIGEST_LEN};
+pub use sha384::{sha384, SHA384_LEN};
 pub use wipe::zeroize;

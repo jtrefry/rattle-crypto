@@ -5,13 +5,14 @@ This library ports code from five RustCrypto crates, each licensed under
 "MIT OR Apache-2.0". It uses them under the MIT license, reproduced below
 with each crate's copyright lines.
 
-- sha2 0.10.8 (https://github.com/RustCrypto/hashes): src/sha256.rt
+- sha2 0.10.8 (https://github.com/RustCrypto/hashes): src/sha256.rt, src/sha384.rt
 - hmac 0.12.1 (https://github.com/RustCrypto/MACs): src/hmac.rt
 - pbkdf2 0.12.2 (https://github.com/RustCrypto/password-hashes): src/pbkdf2.rt
 - keccak 0.1.5 (https://github.com/RustCrypto/sponges): src/keccak.rt
 - sha3 0.10.8 (https://github.com/RustCrypto/hashes): src/keccak.rt
 
 Test vectors in src/vectors.rt come from NIST CAVP (shabytetestvectors.zip),
+Wycheproof (https://github.com/C2SP/wycheproof, Apache-2.0),
 RFC 4231, RFC 7914, and Python's hashlib (SHA3-256), with Keccak-256 values
 from a reference sponge checked against both.
 
