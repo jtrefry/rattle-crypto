@@ -1,0 +1,193 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Arithmetic modulo a 256-bit odd number, in Montgomery form.
+//!
+//! secp256k1 needs two moduli, the field prime and the group order. Both use
+//! this one implementation, so there is one carry chain to review. Numbers
+//! are four 64-bit limbs, least significant first. Every function runs the
+//! same instructions for every value: selection is by mask, and the only
+//! loops with data-dependent work are in `pow`, whose exponent is public.
+
+/// Four limbs, least significant first.
+pub(crate) type Limbs = [u64; 4];
+
+/// A modulus and the constants Montgomery multiplication needs.
+pub(crate) struct Modulus {
+    /// The modulus.
+    pub m: Limbs,
+    /// `2^512 mod m`, which moves a number into Montgomery form.
+    pub r2: Limbs,
+    /// `2^256 mod m`: the number one in Montgomery form.
+    pub one: Limbs,
+    /// `-m^-1 mod 2^64`.
+    pub inv: u64,
+}
+
+pub(crate) const ZERO: Limbs = [0; 4];
+
+/// All ones when `flag` is 1, and zero when it is 0.
+pub(crate) fn mask(flag: u64) -> u64 {
+    std::hint::black_box(0u64.wrapping_sub(flag & 1))
+}
+
+/// `a` when `mask` is all ones, `b` when it is zero.
+pub(crate) fn select(mask: u64, a: &Limbs, b: &Limbs) -> Limbs {
+    let mut out = ZERO;
+    for index in 0..4 {
+        out[index] = (a[index] & mask) | (b[index] & !mask);
+    }
+    out
+}
+
+/// 1 when `a` is zero.
+pub(crate) fn is_zero(a: &Limbs) -> u64 {
+    let any = a[0] | a[1] | a[2] | a[3];
+    ((any | any.wrapping_neg()) >> 63) ^ 1
+}
+
+/// 1 when `a` equals `b`.
+pub(crate) fn is_equal(a: &Limbs, b: &Limbs) -> u64 {
+    is_zero(&[a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]])
+}
+
+/// `a - b` and the borrow, 1 when `a < b`.
+pub(crate) fn subtract(a: &Limbs, b: &Limbs) -> (Limbs, u64) {
+    let mut out = ZERO;
+    let mut borrow = 0u64;
+    for index in 0..4 {
+        let (first, under) = a[index].overflowing_sub(b[index]);
+        let (second, again) = first.overflowing_sub(borrow);
+        out[index] = second;
+        borrow = u64::from(under) | u64::from(again);
+    }
+    (out, borrow)
+}
+
+/// Read 32 big-endian bytes.
+pub(crate) fn from_bytes(bytes: &[u8; 32]) -> Limbs {
+    let mut out = ZERO;
+    for index in 0..4 {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&bytes[24 - index * 8..32 - index * 8]);
+        out[index] = u64::from_be_bytes(word);
+    }
+    out
+}
+
+/// Write 32 big-endian bytes.
+pub(crate) fn to_bytes(limbs: &Limbs) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for index in 0..4 {
+        out[24 - index * 8..32 - index * 8].copy_from_slice(&limbs[index].to_be_bytes());
+    }
+    out
+}
+
+fn low(value: u128) -> u64 {
+    (value & 0xffff_ffff_ffff_ffff) as u64
+}
+
+fn high(value: u128) -> u64 {
+    (value >> 64) as u64
+}
+
+/// `a * b + c + d`, which always fits in 128 bits.
+fn mul_add(a: u64, b: u64, c: u64, d: u64) -> u128 {
+    u128::from(a)
+        .wrapping_mul(u128::from(b))
+        .wrapping_add(u128::from(c))
+        .wrapping_add(u128::from(d))
+}
+
+impl Modulus {
+    /// Bring `extra * 2^256 + a`, which is below `2 * m`, under `m`.
+    pub fn reduce(&self, a: &Limbs, extra: u64) -> Limbs {
+        let (less, borrow) = subtract(a, &self.m);
+        // Keep `a` only when it was already below `m`.
+        select(mask(borrow & (extra ^ 1)), a, &less)
+    }
+
+    pub fn add(&self, a: &Limbs, b: &Limbs) -> Limbs {
+        let mut out = ZERO;
+        let mut carry = 0u64;
+        for index in 0..4 {
+            let sum = mul_add(1, a[index], b[index], carry);
+            out[index] = low(sum);
+            carry = high(sum);
+        }
+        self.reduce(&out, carry)
+    }
+
+    pub fn sub(&self, a: &Limbs, b: &Limbs) -> Limbs {
+        let (mut out, borrow) = subtract(a, b);
+        let back = mask(borrow);
+        let mut carry = 0u64;
+        for index in 0..4 {
+            let sum = mul_add(1, out[index], self.m[index] & back, carry);
+            out[index] = low(sum);
+            carry = high(sum);
+        }
+        out
+    }
+
+    pub fn neg(&self, a: &Limbs) -> Limbs {
+        self.sub(&ZERO, a)
+    }
+
+    /// Montgomery product `a * b / 2^256 mod m`, the CIOS method.
+    pub fn mul(&self, a: &Limbs, b: &Limbs) -> Limbs {
+        let mut t = [0u64; 6];
+        for i in 0..4 {
+            let mut carry = 0u64;
+            for j in 0..4 {
+                let sum = mul_add(a[j], b[i], t[j], carry);
+                t[j] = low(sum);
+                carry = high(sum);
+            }
+            let sum = mul_add(1, t[4], carry, 0);
+            t[4] = low(sum);
+            t[5] = high(sum);
+
+            let q = t[0].wrapping_mul(self.inv);
+            let mut carry = high(mul_add(q, self.m[0], t[0], 0));
+            for j in 1..4 {
+                let sum = mul_add(q, self.m[j], t[j], carry);
+                t[j - 1] = low(sum);
+                carry = high(sum);
+            }
+            let sum = mul_add(1, t[4], carry, 0);
+            t[3] = low(sum);
+            t[4] = t[5].wrapping_add(high(sum));
+        }
+        self.reduce(&[t[0], t[1], t[2], t[3]], t[4])
+    }
+
+    /// Into Montgomery form. `a` must be below `m`.
+    pub fn enter(&self, a: &Limbs) -> Limbs {
+        self.mul(a, &self.r2)
+    }
+
+    /// Out of Montgomery form.
+    pub fn leave(&self, a: &Limbs) -> Limbs {
+        self.mul(a, &[1, 0, 0, 0])
+    }
+
+    /// `a` to a public power.
+    pub fn pow(&self, a: &Limbs, exponent: &Limbs) -> Limbs {
+        let mut out = self.one;
+        for index in (0..256usize).rev() {
+            out = self.mul(&out, &out);
+            if (exponent[index / 64] >> (index % 64)) & 1 == 1 {
+                out = self.mul(&out, a);
+            }
+        }
+        out
+    }
+
+    /// `1 / a` by Fermat's little theorem, for a prime `m`. Zero gives zero.
+    pub fn invert(&self, a: &Limbs) -> Limbs {
+        let (exponent, _) = subtract(&self.m, &[2, 0, 0, 0]);
+        self.pow(a, &exponent)
+    }
+}
