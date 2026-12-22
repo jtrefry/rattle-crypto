@@ -29,6 +29,13 @@ pub(crate) fn wipe_words(words: &mut [u32]) {
     black_box(words);
 }
 
+pub(crate) fn wipe_lanes(lanes: &mut [u64]) {
+    for lane in lanes.iter_mut() {
+        *lane = 0;
+    }
+    black_box(lanes);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -37,9 +44,12 @@ mod tests {
     fn wipes_to_zero() {
         let mut bytes = [7u8; 9];
         let mut words = [7u32; 3];
+        let mut lanes = [7u64; 2];
         zeroize(&mut bytes);
         wipe_words(&mut words);
+        wipe_lanes(&mut lanes);
         assert_eq!(bytes, [0u8; 9]);
         assert_eq!(words, [0u32; 3]);
+        assert_eq!(lanes, [0u64; 2]);
     }
 }
