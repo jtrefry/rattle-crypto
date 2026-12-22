@@ -1,6 +1,6 @@
 # rattle-crypto
 
-SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, and constant-time comparison for [Rattle](https://github.com/anthropics/rattle).
+SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, Keccak-256, and constant-time comparison for [Rattle](https://github.com/anthropics/rattle).
 
 This library is part of [Rattle Tiny API](https://github.com/jtrefry/rattle-tiny-api). `rattle-postgres` uses it for SCRAM sign-in and `rattle-axum` for Bearer key checks. Goals, architecture, and coding patterns live in that repository:
 
@@ -15,6 +15,7 @@ The code is ported from RustCrypto's [`sha2`](https://github.com/RustCrypto/hash
 - `sha256(data)`, and `Sha256` with `new`, `update`, and `finalize` for streaming
 - `hmac_sha256(key, data)`, and `HmacSha256` with `new`, `update`, `finalize`, and `verify`
 - `pbkdf2_sha256(password, salt, rounds, out)`, which returns `Error` for zero rounds or an output length outside RFC 8018's range
+- `keccak256(data)`, and `Keccak256` with `new`, `update`, and `finalize` for streaming. This is Ethereum's Keccak-256 with the original `0x01` padding, not FIPS 202 SHA3-256, so the digests differ.
 - `ct_eq(left, right)`
 - `zeroize(bytes)`, for callers' own secret buffers
 - `DIGEST_LEN` (32) and `BLOCK_LEN` (64)
@@ -52,8 +53,10 @@ Read this before you depend on it.
 - RFC 7914 section 11 PBKDF2-HMAC-SHA-256, plus odd lengths and multi-block output
 - `verify` refusing a flipped bit, a short tag, and an empty tag
 - `ct_eq` catching every single-bit flip
+- Keccak-256 known answers, every length from 0 to 300 bytes, and every split around the 136-byte block edge
+- The same sponge with SHA-3 padding against Python's `hashlib.sha3_256` (OpenSSL), so a permutation slip cannot hide behind Keccak-only vectors
 
-`scripts/fetch_vectors.sh` downloads the NIST and RFC files, checks their SHA-256 hashes, and writes `src/vectors.rt`. Each value is checked against Python's `hashlib` and `hmac` (OpenSSL) on the way, and the edge cases come from them too.
+`scripts/fetch_vectors.sh` downloads the NIST and RFC files, checks their SHA-256 hashes, and writes `src/vectors.rt`. Each value is checked against Python's `hashlib` and `hmac` (OpenSSL) on the way, and the edge cases come from them too. `hashlib` has no Keccak-256, so the script carries a small reference sponge, checks it against `hashlib.sha3_256` at every length from 0 to 300 bytes and against Ethereum's empty-input digest, and only then uses it for Keccak-256 values.
 
 `scripts/mutate.sh` plants one bug at a time, such as a wrong round constant, rotation, pad byte, padding edge, block index, or comparison, and requires the tests to catch each one.
 
