@@ -32,7 +32,6 @@ const ORDER: Modulus = Modulus {
     inv: 0x4b0dff665588b13f,
 };
 
-
 /// The generator's coordinates.
 const GX: Limbs = [0x59f2815b16f81798, 0x029bfcdb2dce28d9, 0x55a06295ce870b07, 0x79be667ef9dcbbac];
 const GY: Limbs = [0x9c47d08ffb10d4b8, 0xfd17b448a6855419, 0x5da4fbfc0e1108a8, 0x483ada7726a3c465];
