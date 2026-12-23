@@ -179,7 +179,7 @@ impl Modulus {
         let mut out = self.one;
         for index in (0..256usize).rev() {
             out = self.mul(&out, &out);
-            if (exponent[index / 64] >> (index % 64)) & 1 == 1 {
+            if bit(exponent, index) == 1 {
                 out = self.mul(&out, a);
             }
         }
@@ -191,4 +191,10 @@ impl Modulus {
         let (exponent, _) = subtract(&self.m, &[2, 0, 0, 0]);
         self.pow(a, &exponent)
     }
+}
+
+/// Bit `index` of a 256-bit number, as 0 or 1. Which bit is public, and the
+/// time taken does not depend on its value.
+pub(crate) fn bit(limbs: &Limbs, index: usize) -> u64 {
+    (limbs[(index / 64) % 4] >> (index % 64)) & 1
 }

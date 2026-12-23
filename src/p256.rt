@@ -9,7 +9,7 @@
 //! and Batina (2015) for `a = -3`, which have no special cases, so doubling,
 //! the identity, and opposite points all take the same path.
 
-use crate::modular::{from_bytes, is_equal, is_zero, subtract, Limbs, Modulus, ZERO};
+use crate::modular::{bit, from_bytes, is_equal, is_zero, subtract, Limbs, Modulus, ZERO};
 use crate::sha256::sha256;
 
 /// The field prime, `2^256 - 2^224 + 2^192 + 2^96 - 1`.
@@ -197,8 +197,7 @@ fn combine(u: &Limbs, p: &Point, v: &Limbs, q: &Point) -> Point {
     let mut out = Point::identity();
     for index in (0..256usize).rev() {
         out = out.add(&out);
-        let bit = |scalar: &Limbs| (scalar[index / 64] >> (index % 64)) & 1 == 1;
-        match (bit(u), bit(v)) {
+        match (bit(u, index) == 1, bit(v, index) == 1) {
             (true, true) => out = out.add(&both),
             (true, false) => out = out.add(p),
             (false, true) => out = out.add(q),

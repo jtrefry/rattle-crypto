@@ -98,31 +98,39 @@ impl Sponge {
     }
 
     fn update(&mut self, data: &[u8]) {
-        let mut rest = data;
-        if self.buffered > 0 {
-            let take = (RATE - self.buffered).min(rest.len());
-            self.buffer[self.buffered..self.buffered + take].copy_from_slice(&rest[..take]);
-            self.buffered += take;
-            rest = &rest[take..];
-            if self.buffered < RATE {
-                return;
-            }
+        let room = RATE.saturating_sub(self.buffered) % RATE;
+        let (start, rest) = data.split_at(room.min(data.len()));
+        self.fill(start);
+        let blocks = rest.chunks_exact(RATE);
+        let end = blocks.remainder();
+        for block in blocks {
+            absorb(&mut self.lanes, block);
+        }
+        self.fill(end);
+    }
+
+    /// Add `bytes`, which must fit in the buffer, and use the buffer once it
+    /// is full.
+    fn fill(&mut self, bytes: &[u8]) {
+        for (slot, byte) in self.buffer.iter_mut().skip(self.buffered).zip(bytes) {
+            *slot = *byte;
+        }
+        self.buffered = self.buffered.saturating_add(bytes.len());
+        if self.buffered >= RATE {
             absorb(&mut self.lanes, &self.buffer);
             self.buffered = 0;
         }
-        while rest.len() >= RATE {
-            absorb(&mut self.lanes, &rest[..RATE]);
-            rest = &rest[RATE..];
-        }
-        self.buffer[..rest.len()].copy_from_slice(rest);
-        self.buffered = rest.len();
     }
 
     fn finalize(mut self) -> [u8; KECCAK256_LEN] {
         let mut block = [0u8; RATE];
-        block[..self.buffered].copy_from_slice(&self.buffer[..self.buffered]);
+        for (slot, byte) in block.iter_mut().zip(self.buffer.iter().take(self.buffered)) {
+            *slot = *byte;
+        }
         // With one byte left, the pad byte and the final bit share it.
-        block[self.buffered] ^= self.pad;
+        if let Some(slot) = block.get_mut(self.buffered) {
+            *slot ^= self.pad;
+        }
         block[RATE - 1] ^= 0x80;
         absorb(&mut self.lanes, &block);
         wipe_bytes(&mut block);
@@ -144,18 +152,10 @@ impl Drop for Sponge {
 /// Xor one `RATE`-byte block into the first 17 lanes, little-endian, then
 /// permute.
 fn absorb(lanes: &mut [u64; 25], block: &[u8]) {
-    for index in 0..RATE / 8 {
-        let at = index * 8;
-        lanes[index] ^= u64::from_le_bytes([
-            block[at],
-            block[at + 1],
-            block[at + 2],
-            block[at + 3],
-            block[at + 4],
-            block[at + 5],
-            block[at + 6],
-            block[at + 7],
-        ]);
+    for (lane, bytes) in lanes.iter_mut().zip(block.chunks_exact(8)) {
+        if let [a, b, c, d, e, f, g, h] = bytes {
+            *lane ^= u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]);
+        }
     }
     keccak_f(lanes);
 }

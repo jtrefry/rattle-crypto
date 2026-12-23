@@ -12,6 +12,7 @@
 
 use crate::hmac::hmac_sha256;
 use crate::modular::{
+    bit,
     from_bytes, is_equal, is_zero, mask, select, subtract, to_bytes, Limbs, Modulus, ZERO,
 };
 use crate::wipe::{wipe_bytes, wipe_lanes};
@@ -223,11 +224,11 @@ fn multiply(scalar: &Limbs, point: &Point) -> Point {
     for index in (0..256usize).rev() {
         out = out.add(&out);
         let more = out.add(point);
-        let bit = mask(scalar[index / 64] >> (index % 64));
+        let chosen = mask(bit(scalar, index));
         out = Point {
-            x: select(bit, &more.x, &out.x),
-            y: select(bit, &more.y, &out.y),
-            z: select(bit, &more.z, &out.z),
+            x: select(chosen, &more.x, &out.x),
+            y: select(chosen, &more.y, &out.y),
+            z: select(chosen, &more.z, &out.z),
         };
     }
     out

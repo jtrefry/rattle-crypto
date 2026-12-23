@@ -20,6 +20,7 @@
 //! - Not audited.
 
 #![dialect(Rust)]
+#![never_panics]
 
 mod ct;
 mod error;

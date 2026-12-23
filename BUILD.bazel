@@ -6,6 +6,19 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # Proved: the compiler checks every function's proof before it builds.
 rattle_library(
     name = "crypto",
+    # A test that fails has to panic. The library itself may not.
+    unproved_tests = [
+        "test_util",
+        "ct-tests",
+        "hmac-tests",
+        "keccak-tests",
+        "p256-tests",
+        "pbkdf2-tests",
+        "secp256k1-tests",
+        "sha256-tests",
+        "sha384-tests",
+        "wipe-tests",
+    ],
     deps = ["@rattle//library/std"],
 )
 
@@ -13,4 +26,6 @@ rattle_test(
     name = "crypto_test",
     size = "medium",
     crate = ":crypto",
+    # Only the test modules above go unproved. `:crypto` is proved in full.
+    proved = False,
 )
