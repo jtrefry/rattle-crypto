@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 //! SHA-256, SHA-384, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, Keccak-256, ECDSA on
-//! secp256k1, and constant-time comparison.
+//! secp256k1, ECDSA verification on P-256, and constant-time comparison.
 //!
 //! Ported from RustCrypto's `sha2`, `hmac`, `pbkdf2`, `keccak`, and `sha3` (MIT
 //! or Apache-2.0; see NOTICE) and tested against NIST CAVP, RFC 4231, and
-//! RFC 7914 vectors, and SHA3-256 and Keccak-256 references. secp256k1 is
-//! written here from SEC 1, RFC 6979, and Renes, Costello, and Batina's
-//! formulas, and tested against Wycheproof.
+//! RFC 7914 vectors, and SHA3-256 and Keccak-256 references. secp256k1
+//! and P-256 are written here from SEC 1, FIPS 186-5, RFC 6979, and Renes,
+//! Costello, and Batina's formulas, and tested against Wycheproof.
 //!
 //! Security notes:
 //!
@@ -26,6 +26,7 @@ mod error;
 mod hmac;
 mod keccak;
 mod modular;
+mod p256;
 mod pbkdf2;
 mod secp256k1;
 mod sha256;
@@ -41,6 +42,7 @@ pub use ct::ct_eq;
 pub use error::Error;
 pub use hmac::{hmac_sha256, HmacSha256};
 pub use keccak::{keccak256, Keccak256, KECCAK256_LEN};
+pub use p256::verify_p256;
 pub use pbkdf2::pbkdf2_sha256;
 pub use secp256k1::{recover_secp256k1, Signature, SigningKey};
 pub use sha256::{sha256, Sha256, BLOCK_LEN, DIGEST_LEN};

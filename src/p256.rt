@@ -1,0 +1,326 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! ECDSA verification on P-256 with SHA-256 (FIPS 186-5, SEC 1).
+//!
+//! This is the signature passkeys make, which WebAuthn calls ES256. It only
+//! verifies: there is no private key here, and every input is public. Points
+//! are projective and added with the complete formulas of Renes, Costello,
+//! and Batina (2015) for `a = -3`, which have no special cases, so doubling,
+//! the identity, and opposite points all take the same path.
+
+use crate::modular::{from_bytes, is_equal, is_zero, subtract, Limbs, Modulus, ZERO};
+use crate::sha256::sha256;
+
+/// The field prime, `2^256 - 2^224 + 2^192 + 2^96 - 1`.
+const FIELD: Modulus = Modulus {
+    m: [0xffffffffffffffff, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001],
+    r2: [0x0000000000000003, 0xfffffffbffffffff, 0xfffffffffffffffe, 0x00000004fffffffd],
+    one: [0x0000000000000001, 0xffffffff00000000, 0xffffffffffffffff, 0x00000000fffffffe],
+    inv: 0x0000000000000001,
+};
+
+/// The group order.
+const ORDER: Modulus = Modulus {
+    m: [0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000],
+    r2: [0x83244c95be79eea2, 0x4699799c49bd6fa6, 0x2845b2392b6bec59, 0x66e12d94f3d95620],
+    one: [0x0c46353d039cdaaf, 0x4319055258e8617b, 0x0000000000000000, 0x00000000ffffffff],
+    inv: 0xccd1c8aaee00bc4f,
+};
+
+/// The curve is `y^2 = x^3 - 3x + B`.
+const B: Limbs = [0x3bce3c3e27d2604b, 0x651d06b0cc53b0f6, 0xb3ebbd55769886bc, 0x5ac635d8aa3a93e7];
+
+/// The generator's coordinates.
+const GX: Limbs = [0xf4a13945d898c296, 0x77037d812deb33a0, 0xf8bce6e563a440f2, 0x6b17d1f2e12c4247];
+const GY: Limbs = [0xcbb6406837bf51f5, 0x2bce33576b315ece, 0x8ee7eb4a7c0f9e16, 0x4fe342e2fe1a7f9b];
+
+/// Whether `signature` is `public_key`'s signature over the SHA-256 hash of
+/// `message`.
+///
+/// The key is `x` then `y`, big-endian, with no `0x04` prefix. The signature
+/// is strict DER, as WebAuthn sends it. A key off the curve, a number out of
+/// range, and any other encoding are all `false`. Both `s` and its negative
+/// pass, as the standard says, so do not use a signature as a unique id.
+pub fn verify_p256(public_key: &[u8; 64], message: &[u8], signature: &[u8]) -> bool {
+    let Some(key) = Point::from_public(public_key) else {
+        return false;
+    };
+    let Some((r, s)) = parse(signature) else {
+        return false;
+    };
+    let z = ORDER.enter(&ORDER.reduce(&from_bytes(&sha256(message)), 0));
+    let inverse = ORDER.invert(&ORDER.enter(&s));
+    let u1 = ORDER.leave(&ORDER.mul(&z, &inverse));
+    let u2 = ORDER.leave(&ORDER.mul(&ORDER.enter(&r), &inverse));
+    match combine(&u1, &Point::generator(), &u2, &key).affine_x() {
+        // The field is wider than the group, so `x` may need one subtraction.
+        Some(x) => is_equal(&ORDER.reduce(&x, 0), &r) == 1,
+        None => false,
+    }
+}
+
+/// `r` and `s` from `SEQUENCE { INTEGER, INTEGER }`, with nothing after it.
+fn parse(signature: &[u8]) -> Option<(Limbs, Limbs)> {
+    let (body, rest) = element(signature, 0x30)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let (r, rest) = element(body, 0x02)?;
+    let (s, rest) = element(rest, 0x02)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    Some((integer(r)?, integer(s)?))
+}
+
+/// The contents of one DER element with this tag, and what follows it. Two
+/// 33-byte integers fit in a one-byte length, so no other form is allowed.
+fn element(bytes: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+    let (head, rest) = bytes.split_at_checked(2)?;
+    if head[0] != tag || head[1] >= 0x80 {
+        return None;
+    }
+    rest.split_at_checked(usize::from(head[1]))
+}
+
+/// A DER integer from 1 to the group order less 1, in its shortest form. Zero
+/// needs no check of its own: its shortest form is one zero byte, which the
+/// rule about leading zeros refuses.
+fn integer(bytes: &[u8]) -> Option<Limbs> {
+    let digits = match bytes {
+        // A leading zero is allowed only where the number would look negative.
+        [0, rest @ ..] => {
+            if *rest.first()? < 0x80 {
+                return None;
+            }
+            rest
+        }
+        [first, ..] if *first < 0x80 => bytes,
+        _ => return None,
+    };
+    let start = 32usize.checked_sub(digits.len())?;
+    let mut wide = [0u8; 32];
+    wide[start..].copy_from_slice(digits);
+    let value = from_bytes(&wide);
+    if below(&value, &ORDER) { Some(value) } else { None }
+}
+
+fn below(value: &Limbs, modulus: &Modulus) -> bool {
+    subtract(value, &modulus.m).1 == 1
+}
+
+/// A projective point with coordinates in Montgomery form. `z` is zero only
+/// for the identity.
+#[derive(Clone, Copy)]
+struct Point {
+    x: Limbs,
+    y: Limbs,
+    z: Limbs,
+}
+
+impl Point {
+    fn identity() -> Point {
+        Point { x: ZERO, y: FIELD.one, z: ZERO }
+    }
+
+    fn generator() -> Point {
+        Point { x: FIELD.enter(&GX), y: FIELD.enter(&GY), z: FIELD.one }
+    }
+
+    /// A public key, if both coordinates are in range and on the curve. The
+    /// curve's cofactor is 1, so every such point is in the group.
+    fn from_public(bytes: &[u8; 64]) -> Option<Point> {
+        let mut half = [0u8; 32];
+        half.copy_from_slice(&bytes[..32]);
+        let x = from_bytes(&half);
+        half.copy_from_slice(&bytes[32..]);
+        let y = from_bytes(&half);
+        if !below(&x, &FIELD) || !below(&y, &FIELD) {
+            return None;
+        }
+        let f = &FIELD;
+        let (x, y) = (f.enter(&x), f.enter(&y));
+        let cube = f.mul(&f.mul(&x, &x), &x);
+        let right = f.add(&f.sub(&cube, &triple(&x)), &f.enter(&B));
+        if is_equal(&f.mul(&y, &y), &right) == 0 {
+            return None;
+        }
+        Some(Point { x, y, z: f.one })
+    }
+
+    /// `self + other`, for any two points.
+    fn add(&self, other: &Point) -> Point {
+        let f = &FIELD;
+        let b = f.enter(&B);
+        let xx = f.mul(&self.x, &other.x);
+        let yy = f.mul(&self.y, &other.y);
+        let zz = f.mul(&self.z, &other.z);
+        let cross = |a: &Limbs, b: &Limbs, c: &Limbs, d: &Limbs, ac: &Limbs, bd: &Limbs| {
+            f.sub(&f.mul(&f.add(a, b), &f.add(c, d)), &f.add(ac, bd))
+        };
+        let xy = cross(&self.x, &self.y, &other.x, &other.y, &xx, &yy);
+        let yz = cross(&self.y, &self.z, &other.y, &other.z, &yy, &zz);
+        let xz = cross(&self.x, &self.z, &other.x, &other.z, &xx, &zz);
+        let zz3 = triple(&zz);
+        // 3(xz - b*zz)
+        let shift = triple(&f.sub(&xz, &f.mul(&b, &zz)));
+        // 3(b*xz - xx - 3zz)
+        let slope = triple(&f.sub(&f.sub(&f.mul(&b, &xz), &xx), &zz3));
+        // 3(xx - zz)
+        let spread = f.sub(&triple(&xx), &zz3);
+        let sum = f.add(&yy, &shift);
+        let difference = f.sub(&yy, &shift);
+        Point {
+            x: f.sub(&f.mul(&xy, &sum), &f.mul(&yz, &slope)),
+            y: f.add(&f.mul(&difference, &sum), &f.mul(&spread, &slope)),
+            z: f.add(&f.mul(&yz, &difference), &f.mul(&xy, &spread)),
+        }
+    }
+
+    /// The plain `x` coordinate, or `None` for the identity.
+    fn affine_x(&self) -> Option<Limbs> {
+        if is_zero(&self.z) == 1 {
+            return None;
+        }
+        Some(FIELD.leave(&FIELD.mul(&self.x, &FIELD.invert(&self.z))))
+    }
+}
+
+fn triple(a: &Limbs) -> Limbs {
+    FIELD.add(&FIELD.add(a, a), a)
+}
+
+/// `u * p + v * q`, sharing the doublings. The scalars are public.
+fn combine(u: &Limbs, p: &Point, v: &Limbs, q: &Point) -> Point {
+    let both = p.add(q);
+    let mut out = Point::identity();
+    for index in (0..256usize).rev() {
+        out = out.add(&out);
+        let bit = |scalar: &Limbs| (scalar[index / 64] >> (index % 64)) & 1 == 1;
+        match (bit(u), bit(v)) {
+            (true, true) => out = out.add(&both),
+            (true, false) => out = out.add(p),
+            (false, true) => out = out.add(q),
+            (false, false) => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modular::to_bytes;
+    use crate::test_util::from_hex;
+    use crate::vectors::P256_WYCHEPROOF;
+
+    fn key(text: &str) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        out.copy_from_slice(&from_hex(text));
+        out
+    }
+
+    fn joined(x: &Limbs, y: &Limbs) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        out[..32].copy_from_slice(&to_bytes(x));
+        out[32..].copy_from_slice(&to_bytes(y));
+        out
+    }
+
+    #[test]
+    fn wycheproof_signatures() {
+        for (public, message, signature, valid) in P256_WYCHEPROOF.iter() {
+            let found = verify_p256(&key(public), &from_hex(message), &from_hex(signature));
+            assert_eq!(found, *valid, "{message} {signature}");
+        }
+    }
+
+    #[test]
+    fn a_changed_message_key_or_signature_is_refused() {
+        let (public, message, signature, _) =
+            P256_WYCHEPROOF.iter().find(|(_, message, _, valid)| *valid && !message.is_empty()).unwrap();
+        let (public, message, signature) = (key(public), from_hex(message), from_hex(signature));
+        assert!(verify_p256(&public, &message, &signature));
+        let mut other = message.clone();
+        other[0] ^= 1;
+        assert!(!verify_p256(&public, &other, &signature));
+        for at in 0..signature.len() {
+            let mut other = signature.clone();
+            other[at] ^= 1;
+            assert!(!verify_p256(&public, &message, &other), "byte {at}");
+        }
+        for at in [0usize, 31, 32, 63] {
+            let mut other = public;
+            other[at] ^= 1;
+            assert!(!verify_p256(&other, &message, &signature), "key byte {at}");
+        }
+    }
+
+    #[test]
+    fn keys_off_the_curve_or_out_of_range_are_refused() {
+        assert!(Point::from_public(&joined(&GX, &GY)).is_some());
+        assert!(Point::from_public(&[0; 64]).is_none());
+        assert!(Point::from_public(&joined(&GY, &GX)).is_none());
+        // The point with x = 0 is on the curve; x = p is the same point
+        // written out of range.
+        let root = FIELD.leave(&FIELD.pow(
+            &FIELD.enter(&B),
+            &[0, 0x0000000040000000, 0x4000000000000000, 0x3fffffffc0000000],
+        ));
+        assert!(Point::from_public(&joined(&ZERO, &root)).is_some());
+        assert!(Point::from_public(&joined(&FIELD.m, &root)).is_none());
+        // And a y written out of range, for a point whose y is small enough.
+        assert!(Point::from_public(&joined(&GX, &[0xffffffffffffffff; 4])).is_none());
+    }
+
+    #[test]
+    fn only_the_shortest_der_is_read() {
+        assert_eq!(parse(&from_hex("3006020101020102")), Some(([1, 0, 0, 0], [2, 0, 0, 0])));
+        for bad in [
+            "", "30", "3000", "3006020101020102ff", "300702010102020002", "30070202000102010a",
+            "3006020100020102", "3006020101020100", "3006020181020102", "300502010102", "3106020101020102",
+            "308106020101020102", "3006030101020102", "30080201010201020000", "300402000200", "30050200020102",
+            "30050201010200",
+        ] {
+            assert_eq!(parse(&from_hex(bad)), None, "{bad}");
+        }
+        // The order itself is out of range, and one less is not.
+        let (last, _) = subtract(&ORDER.m, &[1, 0, 0, 0]);
+        for (value, fits) in [(ORDER.m, false), (last, true)] {
+            let mut der = vec![0u8];
+            der.extend_from_slice(&to_bytes(&value));
+            assert_eq!(integer(&der).is_some(), fits);
+        }
+        // 34 bytes never fit.
+        assert_eq!(integer(&[1; 34]), None);
+    }
+
+    #[test]
+    fn addition_covers_the_identity_and_opposite_points() {
+        let g = Point::generator();
+        let zero = Point::identity();
+        assert_eq!(g.add(&zero).affine_x(), Some(GX));
+        assert_eq!(zero.add(&g).affine_x(), Some(GX));
+        assert!(zero.add(&zero).affine_x().is_none());
+        let minus = Point { x: g.x, y: FIELD.neg(&g.y), z: g.z };
+        assert!(g.add(&minus).affine_x().is_none());
+        let three = combine(&[3, 0, 0, 0], &g, &ZERO, &g);
+        assert_eq!(three.affine_x(), g.add(&g).add(&g).affine_x());
+        assert_eq!(combine(&[1, 0, 0, 0], &g, &[2, 0, 0, 0], &g).affine_x(), three.affine_x());
+        assert!(combine(&ORDER.m, &g, &ZERO, &g).affine_x().is_none());
+    }
+
+    #[test]
+    fn arithmetic_wraps_at_both_moduli() {
+        for m in [&FIELD, &ORDER] {
+            let (last, _) = subtract(&m.m, &[1, 0, 0, 0]);
+            assert_eq!(m.add(&last, &[1, 0, 0, 0]), ZERO);
+            assert_eq!(m.sub(&ZERO, &[1, 0, 0, 0]), last);
+            assert_eq!(m.enter(&[1, 0, 0, 0]), m.one);
+            let wide = m.enter(&last);
+            assert_eq!(m.leave(&m.mul(&wide, &wide)), [1, 0, 0, 0]);
+            assert_eq!(m.mul(&wide, &m.invert(&wide)), m.one);
+        }
+    }
+}
