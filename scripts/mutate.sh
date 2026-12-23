@@ -91,6 +91,19 @@ mutants=(
   'secp256k1.rt @@ value: [1; 32] @@ value: [0; 32] @@ rfc6979 starting value'
   'secp256k1.rt @@ nonces.mix(1, &seed); @@ nonces.mix(0, &seed); @@ rfc6979 second step'
   'secp256k1.rt @@ &ORDER.leave(&z)); @@ &from_bytes(hash)); @@ rfc6979 hash is reduced'
+  'p256.rt @@ const GX: Limbs = [0xf4a13945d898c296, @@ const GX: Limbs = [0xf4a13945d898c297, @@ p256 generator x'
+  'p256.rt @@ const B: Limbs = [0x3bce3c3e27d2604b, @@ const B: Limbs = [0x3bce3c3e27d2604c, @@ p256 curve constant'
+  'p256.rt @@ if is_equal(&f.mul(&y, &y), &right) == 0 { @@ if is_zero(&right) == 1 { @@ p256 key off the curve'
+  'p256.rt @@ if !below(&x, &FIELD) || !below(&y, &FIELD) { @@ if !below(&y, &FIELD) { @@ p256 key x out of range'
+  'p256.rt @@ if below(&value, &ORDER) { @@ if value != ZERO { @@ p256 number above the order'
+  'p256.rt @@ if *rest.first()? < 0x80 { @@ if rest.is_empty() { @@ p256 padded integer'
+  'p256.rt @@ [first, ..] if *first < 0x80 => bytes, @@ [_, ..] => bytes, @@ p256 negative integer'
+  'p256.rt @@ let (body, rest) = element(signature, 0x30)?;\n    if !rest.is_empty() { @@ let (body, rest) = element(signature, 0x30)?;\n    if rest.len() > 9000 { @@ p256 bytes after the signature'
+  'p256.rt @@ let (s, rest) = element(rest, 0x02)?;\n    if !rest.is_empty() { @@ let (s, rest) = element(rest, 0x02)?;\n    if rest.len() > 9000 { @@ p256 bytes inside the sequence'
+  'p256.rt @@ if head[0] != tag || head[1] >= 0x80 { @@ if head[1] >= 0x80 { @@ p256 der tag'
+  'p256.rt @@ is_equal(&ORDER.reduce(&x, 0), &r) == 1 @@ is_equal(&x, &r) == 1 @@ p256 x above the order'
+  'p256.rt @@ let u1 = ORDER.leave(&ORDER.mul(&z, &inverse)); @@ let u1 = ORDER.leave(&inverse); @@ p256 hash ignored'
+  'p256.rt @@ (true, true) => out = out.add(&both), @@ (true, true) => out = out.add(p), @@ p256 shared bit'
 )
 
 # try_mutant FOLDER MUTANT: print one result line.

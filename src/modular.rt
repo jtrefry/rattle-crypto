@@ -3,11 +3,12 @@
 
 //! Arithmetic modulo a 256-bit odd number, in Montgomery form.
 //!
-//! secp256k1 needs two moduli, the field prime and the group order. Both use
-//! this one implementation, so there is one carry chain to review. Numbers
-//! are four 64-bit limbs, least significant first. Every function runs the
-//! same instructions for every value: selection is by mask, and the only
-//! loops with data-dependent work are in `pow`, whose exponent is public.
+//! secp256k1 and P-256 each need two moduli, the field prime and the group
+//! order. All use this one implementation, so there is one carry chain to
+//! review. Numbers are four 64-bit limbs, least significant first. Every
+//! function runs the same instructions for every value: selection is by mask,
+//! and the only loops with data-dependent work are in `pow`, whose exponent is
+//! public.
 
 /// Four limbs, least significant first.
 pub(crate) type Limbs = [u64; 4];

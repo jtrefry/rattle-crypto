@@ -291,6 +291,58 @@ for group in json.loads((scratch / "wycheproof.json").read_text())["testGroups"]
         wycheproof.append((public[2:], t["msg"], t["sig"], valid))
 check(len(wycheproof) > 200, "wycheproof count")
 
+# Wycheproof's P-256 signatures, in DER. The valid ones are checked again
+# here with their own plain curve arithmetic.
+P2 = 2**256 - 2**224 + 2**192 + 2**96 - 1
+N2 = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+G2 = (0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+      0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5)
+
+
+def p256_add(a, b):
+    if a is None or b is None:
+        return a or b
+    if a[0] == b[0]:
+        if (a[1] + b[1]) % P2 == 0:
+            return None
+        k = (3 * a[0] * a[0] - 3) * pow(2 * a[1], -1, P2) % P2
+    else:
+        k = (b[1] - a[1]) * pow(b[0] - a[0], -1, P2) % P2
+    x = (k * k - a[0] - b[0]) % P2
+    return x, (k * (a[0] - x) - a[1]) % P2
+
+
+def p256_mul(k, point):
+    out = None
+    while k:
+        if k & 1:
+            out = p256_add(out, point)
+        point = p256_add(point, point)
+        k >>= 1
+    return out
+
+
+p256 = []
+for group in json.loads((scratch / "p256.json").read_text())["testGroups"]:
+    public = group["publicKey"]["uncompressed"]
+    check(public.startswith("04") and len(public) == 130, "p256 key")
+    check(group["sha"] == "SHA-256", "p256 hash")
+    for t in group["tests"]:
+        check(t["result"] in ("valid", "invalid"), "p256 result")
+        valid = t["result"] == "valid"
+        if valid:
+            sig = bytes.fromhex(t["sig"])
+            split = 4 + sig[3]
+            r = int.from_bytes(sig[4:split], "big")
+            s = int.from_bytes(sig[split + 2:], "big")
+            z = int.from_bytes(hashlib.sha256(bytes.fromhex(t["msg"])).digest(), "big")
+            q = (int(public[2:66], 16), int(public[66:], 16))
+            i = pow(s, -1, N2)
+            point = p256_add(p256_mul(z * i % N2, G2), p256_mul(r * i % N2, q))
+            check(point is not None and point[0] % N2 == r, "p256 %d" % t["tcId"])
+        p256.append((public[2:], t["msg"], t["sig"], valid))
+check(len(p256) > 400, "p256 count")
+
 
 def lit(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\0", "\\0") + '"'
@@ -395,6 +447,13 @@ w("/// Wycheproof ecdsa_secp256k1_sha256_p1363: public key, message, signature,"
 w("/// and whether it is valid.")
 w("pub(crate) const ECDSA_WYCHEPROOF: [(&str, &str, &str, bool); %d] = [" % len(wycheproof))
 for q, m, sig, valid in wycheproof:
+    w("    (%s, %s, %s, %s)," % (lit(q), lit(m), lit(sig), "true" if valid else "false"))
+w("];")
+w("")
+w("/// Wycheproof ecdsa_secp256r1_sha256: public key, message, DER signature, and")
+w("/// whether it is valid.")
+w("pub(crate) const P256_WYCHEPROOF: [(&str, &str, &str, bool); %d] = [" % len(p256))
+for q, m, sig, valid in p256:
     w("    (%s, %s, %s, %s)," % (lit(q), lit(m), lit(sig), "true" if valid else "false"))
 w("];")
 out_path.write_text("\n".join(o) + "\n")
