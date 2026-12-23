@@ -30,7 +30,7 @@ pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8]) 
     let mut index: u32 = 0;
     for chunk in out.chunks_mut(DIGEST_LEN) {
         // The length check above keeps this below 2^32.
-        index += 1;
+        index = index.wrapping_add(1);
         let mut first = prf.clone();
         first.update(salt);
         first.update(&index.to_be_bytes());
@@ -44,7 +44,9 @@ pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8]) 
                 t[byte] ^= u[byte];
             }
         }
-        chunk.copy_from_slice(&t[..chunk.len()]);
+        for (slot, byte) in chunk.iter_mut().zip(&t) {
+            *slot = *byte;
+        }
         wipe_bytes(&mut u);
         wipe_bytes(&mut t);
     }

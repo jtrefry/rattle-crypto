@@ -50,18 +50,20 @@ const H: [u64; 8] = [
 /// SHA-384 of `data`.
 pub fn sha384(data: &[u8]) -> [u8; SHA384_LEN] {
     let mut state = H;
-    let whole = data.len() - data.len() % BLOCK;
-    let mut at = 0;
-    while at < whole {
-        compress(&mut state, &data[at..at + BLOCK]);
-        at += BLOCK;
-    }
+    let blocks = data.chunks_exact(BLOCK);
     // The last block holds the rest, one set bit, and the length in bits. The
     // length takes 16 bytes, so a long rest spills into a second block.
-    let rest = &data[whole..];
+    let rest = blocks.remainder();
+    for block in blocks {
+        compress(&mut state, block);
+    }
     let mut tail = [0u8; 2 * BLOCK];
-    tail[..rest.len()].copy_from_slice(rest);
-    tail[rest.len()] = 0x80;
+    for (slot, byte) in tail.iter_mut().zip(rest) {
+        *slot = *byte;
+    }
+    if let Some(slot) = tail.get_mut(rest.len()) {
+        *slot = 0x80;
+    }
     let end = if rest.len() < BLOCK - 16 { BLOCK } else { 2 * BLOCK };
     let bits = (data.len() as u128).wrapping_mul(8);
     tail[end - 16..end].copy_from_slice(&bits.to_be_bytes());
@@ -80,10 +82,10 @@ pub fn sha384(data: &[u8]) -> [u8; SHA384_LEN] {
 
 fn compress(state: &mut [u64; 8], block: &[u8]) {
     let mut w = [0u64; 80];
-    for index in 0..16 {
-        let mut word = [0u8; 8];
-        word.copy_from_slice(&block[index * 8..index * 8 + 8]);
-        w[index] = u64::from_be_bytes(word);
+    for (word, bytes) in w.iter_mut().zip(block.chunks_exact(8)) {
+        if let [a, b, c, d, e, f, g, h] = bytes {
+            *word = u64::from_be_bytes([*a, *b, *c, *d, *e, *f, *g, *h]);
+        }
     }
     for index in 16..80 {
         let a = w[index - 15];

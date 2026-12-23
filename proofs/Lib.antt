@@ -1,0 +1,9 @@
+-- Copyright 2026 James Trefry
+-- SPDX-License-Identifier: MIT
+
+-- What the compiler may use to prove that nothing here panics.
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.alloc.specs.Lemmas.Collecting use with_iterators
+from Rattle.std.specs.Lemmas.Lookups use with_maps
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, with_iterators, with_maps)
