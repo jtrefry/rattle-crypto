@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+ghost { from Rattle.std.specs.Fmt use message };
+
 /// Why a key derivation was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -13,10 +15,13 @@ pub enum Error {
 }
 
 impl fmt::Display for Error {
+    // Printing one cannot panic, so a proved app may use it in `format!`.
+    ghost shows = { λ _. Some message };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::ZeroRounds => f.write_str("PBKDF2 rounds must be at least 1"),
-            Error::OutputLength => f.write_str("PBKDF2 output length is out of range"),
+            Error::ZeroRounds => write!(f, "PBKDF2 rounds must be at least 1"),
+            Error::OutputLength => write!(f, "PBKDF2 output length is out of range"),
         }
     }
 }

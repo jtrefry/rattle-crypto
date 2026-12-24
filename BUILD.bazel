@@ -1,7 +1,7 @@
 # Copyright 2026 James Trefry
 # SPDX-License-Identifier: MIT
 
-load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
 
 # Proved: the compiler checks every function's proof before it builds.
 rattle_library(
@@ -28,4 +28,15 @@ rattle_test(
     crate = ":crypto",
     # Only the test modules above go unproved. `:crypto` is proved in full.
     proved = False,
+)
+
+# The program in README.md.
+rattle_binary(
+    name = "webhook",
+    root = "examples/webhook.rt",
+    srcs = ["examples/webhook.rt"],
+    deps = [
+        ":crypto",
+        "@rattle//library/std",
+    ],
 )
