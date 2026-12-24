@@ -15,6 +15,14 @@ jobs:
       - name: Check out rattle-crypto
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
+      - name: Check that README.md shows examples/webhook.rt
+        run: |
+          python3 - <<'PY'
+          program = open("examples/webhook.rt").read()
+          program = program[program.index("#![dialect"):]
+          assert "```rust\n" + program + "```" in open("README.md").read(), "copy examples/webhook.rt into README.md"
+          PY
+
       - name: Check out Rattle
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

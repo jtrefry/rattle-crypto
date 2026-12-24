@@ -1,48 +1,77 @@
-# rattle-crypto
+<p align="center">
+  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-crypto: Hashes, MACs, and signatures. Checked against NIST vectors. The picture is of Gemheart, a deep blue rattlesnake among crystals.">
+</p>
 
-SHA-256, SHA-384, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, Keccak-256, ECDSA on secp256k1, ECDSA verification on P-256, and constant-time comparison for [Rattle](https://github.com/anthropics/rattle).
+<h1 align="center">rattle-crypto</h1>
 
-**Building an app?** This is one of the parts. Start with [Rattle Web](https://github.com/jtrefry/rattle-web) for websites and web apps, or [Rattle Tiny API](https://github.com/jtrefry/rattle-tiny-api) for JSON APIs: frameworks for building with AI, where the compiler checks the work.
+<p align="center">
+  <b>Hashes, MACs, and signatures for <a href="https://github.com/anthropics/rattle">Rattle</a>, checked against published test vectors.</b>
+</p>
 
-This library is part of [Rattle Tiny API](https://github.com/jtrefry/rattle-tiny-api). `rattle-postgres` uses it for SCRAM sign-in and `rattle-axum` for Bearer key checks. Goals, architecture, and coding patterns live in that repository:
+<p align="center">
+  <a href="https://github.com/jtrefry/rattle-crypto/actions/workflows/test.yml"><img src="https://github.com/jtrefry/rattle-crypto/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests"></a>
+  <img src="https://img.shields.io/badge/never_panics-proved-12a071" alt="Never panics: proved">
+  <img src="https://img.shields.io/badge/status-research_preview-orange" alt="Status: research preview">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+</p>
 
-- [Architecture](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/README.md)
-- [Coding patterns](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/patterns.md)
-- [Library plan](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/plans/libraries.md)
+<p align="center">
+  <a href="#an-example">Example</a> · <a href="#reference">Reference</a> · <a href="#read-this-before-you-depend-on-it">Security</a> · <a href="#tests">Tests</a> · <a href="#try-it">Try it</a>
+</p>
 
-The code is ported from RustCrypto's [`sha2`](https://github.com/RustCrypto/hashes), [`hmac`](https://github.com/RustCrypto/MACs), and [`pbkdf2`](https://github.com/RustCrypto/password-hashes) crates, under their MIT license. See [NOTICE](NOTICE). The secp256k1 and P-256 code is written here, from SEC 1, FIPS 186-5, RFC 6979, and the complete addition formulas of [Renes, Costello, and Batina](https://eprint.iacr.org/2015/1060).
+A small set of primitives: the ones that sign-in, sessions, API keys, and database logins need. It verifies the signatures that passkeys make, and the ones that GitHub and Stripe put on webhooks use its HMAC.
 
-## Public API
+**No outside party has audited it.** Read [what that means](#read-this-before-you-depend-on-it) first.
 
-- `sha256(data)`, and `Sha256` with `new`, `update`, and `finalize` for streaming
-- `hmac_sha256(key, data)`, and `HmacSha256` with `new`, `update`, `finalize`, and `verify`
-- `pbkdf2_sha256(password, salt, rounds, out)`, which returns `Error` for zero rounds or an output length outside RFC 8018's range
-- `keccak256(data)`, and `Keccak256` with `new`, `update`, and `finalize` for streaming. This is Ethereum's Keccak-256 with the original `0x01` padding, not FIPS 202 SHA3-256, so the digests differ.
-- `sha384(data)`
-- `SigningKey`, a secp256k1 private key, with `new`, `public_key`, and `sign`. Nonces come from RFC 6979 and `s` is always low, as Ethereum requires.
-- `recover_secp256k1(hash, signature, odd)`, the public key that made a signature, like Ethereum's `ecrecover`
-- `verify_p256(public_key, message, signature)`, for the DER signatures passkeys make (WebAuthn's ES256). It hashes the message with SHA-256 itself.
-- `ct_eq(left, right)`
-- `zeroize(bytes)`, for callers' own secret buffers
-- `DIGEST_LEN` (32) and `BLOCK_LEN` (64)
+**Building an app?** Start one level up, where more is done for you: [rattle-web](https://github.com/jtrefry/rattle-web) for websites and web apps, or [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api) for JSON APIs. They are frameworks for building with AI, where the compiler checks the work, and this library is one of their parts. Use it directly for something of your own.
+
+## An example
 
 ```rust
-let tag = crypto::hmac_sha256(b"key", b"message");
+#![dialect(Rust)]
+#![never_panics]
 
-let mut mac = crypto::HmacSha256::new(b"key");
-mac.update(b"message");
-assert!(mac.verify(&tag));
+use std::process::ExitCode;
 
-let mut key = [0u8; 32];
-crypto::pbkdf2_sha256(b"password", b"salt", 600_000, &mut key)?;
+use crypto::{hmac_sha256, HmacSha256};
+
+/// Whether a webhook came from someone who knows the secret.
+fn genuine(secret: &[u8], body: &[u8], tag: &[u8]) -> bool {
+    let mut mac = HmacSha256::new(secret);
+    mac.update(body);
+    mac.verify(tag)
+}
+
+fn main() -> ExitCode {
+    let secret = b"a long random secret";
+    let tag = hmac_sha256(secret, b"pay 10");
+    let honest = genuine(secret, b"pay 10", &tag);
+    let forged = genuine(secret, b"pay 99", &tag);
+    if honest && !forged { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
 ```
 
-## Security
+CI builds this program on every change, and the compiler proves that it cannot panic.
 
-Read this before you depend on it.
+## Reference
 
-- **Not audited.** No outside party has reviewed this code.
-- **Proved safe, tested correct.** Rattle proves the library is memory safe. It does not prove the output matches FIPS 180-4. That rests on the tests below.
+| Take | To get |
+|---|---|
+| `sha256`, `sha384`, and `Sha256` for data in parts | SHA-2 hashes |
+| `hmac_sha256`, and `HmacSha256` for data in parts | A MAC. `verify` compares it in constant time |
+| `pbkdf2_sha256(password, salt, rounds, out)` | A key from a password. It refuses zero rounds |
+| `verify_p256(public_key, message, signature)` | Whether a passkey (WebAuthn's ES256) made this signature |
+| `SigningKey`, `recover_secp256k1` | Ethereum's signatures: RFC 6979 nonces, and a low `s` |
+| `keccak256`, `Keccak256` | Ethereum's Keccak-256, which is not SHA3-256: the padding differs |
+| `ct_eq(left, right)` | Whether two secrets match, in constant time |
+| `zeroize(bytes)` | Your own secret buffer, wiped |
+
+SHA-2, HMAC, and PBKDF2 are ported from RustCrypto's [`sha2`](https://github.com/RustCrypto/hashes), [`hmac`](https://github.com/RustCrypto/MACs), and [`pbkdf2`](https://github.com/RustCrypto/password-hashes) crates, under their MIT license. See [NOTICE](NOTICE). The secp256k1 and P-256 code is written here, from SEC 1, FIPS 186-5, RFC 6979, and the complete addition formulas of [Renes, Costello, and Batina](https://eprint.iacr.org/2015/1060).
+
+## Read this before you depend on it
+
+- **Not audited.** No outside party has reviewed this code. Anthropic says that Rattle itself is a research preview, not for production.
+- **Proved safe, tested correct.** Rattle proves that the library is memory safe and cannot panic. It does not prove that the output is right. That rests on the tests below.
 - **Timing.** The hash and MAC do no table lookups and no branches on secret data. `ct_eq` and `HmacSha256::verify` read every byte and pass the running result through `black_box`. Rattle's threat model leaves timing side channels out of scope, so this is a best effort. Lengths are not secret.
 - **Wiping.** Key blocks, pads, schedules, and intermediate values are zeroed when done, and hasher state is zeroed on drop. Rattle has no volatile writes, so this is also best effort. Copies the compiler makes for moves and registers are not covered.
 - **`verify` needs the full tag.** A short tag is refused, so a caller cannot be made to accept a prefix.
@@ -73,21 +102,57 @@ Read this before you depend on it.
 
 `scripts/mutate.sh` plants one bug at a time, such as a wrong round constant, rotation, pad byte, padding edge, block index, or comparison, and requires the tests to catch each one.
 
-## Clone
+## Try it
 
-Develop on x86-64 Linux. Sibling clones under one parent folder are the local Bazel layout:
+Rattle builds on x86-64 Linux. You need `git`, `curl`, and [Bazelisk](https://github.com/bazelbuild/bazelisk) installed as `bazel`. The compiler and the libraries sit side by side in one folder:
+
+```sh
+mkdir rattle-dev && cd rattle-dev
+git clone https://github.com/anthropics/rattle
+git -C rattle checkout 3237c1496bb7566637d2bacf51c67d8c984d4e56
+git clone https://github.com/jtrefry/rattle-crypto
+
+# A prebuilt compiler, so you need not bootstrap it
+mkdir -p rattle/rattle/build
+curl -fsSL -o rattle/rattle/build/rattle https://github.com/jtrefry/rattle-tiny-api/releases/download/rattle-3237c14/rattle
+echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle/rattle/build/rattle" | sha256sum -c
+chmod +x rattle/rattle/build/rattle
+```
+
+Then run every test vector:
+
+```sh
+cd rattle-crypto && bazel test //...
+```
+
+The first build also checks the proofs of the standard library, which takes 10 minutes or more. Later builds reuse them.
+
+## Use it in your app
+
+Add this to `MODULE.bazel`, and `@rattle_crypto//:crypto` to the `deps` in `BUILD.bazel`:
 
 ```
-git clone https://github.com/anthropics/rattle.git
-git clone https://github.com/jtrefry/rattle-crypto.git
-git clone https://github.com/jtrefry/rattle-tiny-api.git
+bazel_dep(name = "rattle_crypto")
+local_path_override(
+    module_name = "rattle_crypto",
+    path = "../rattle-crypto",
+)
 ```
 
-`MODULE.bazel` points `rattle` at `../rattle/rattle`.
+Rattle has no package registry, so an app names the folder of each library it uses.
 
-## Build and test
+## The family
 
-```
-bazel test //:crypto_test
-scripts/mutate.sh
-```
+| Repo | What it is |
+|---|---|
+| [rattle-web](https://github.com/jtrefry/rattle-web) | Websites and web apps: pages, sign-in, sessions, assets |
+| [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api) | JSON APIs: keys, a store, OpenAPI |
+| [rattle-axum](https://github.com/jtrefry/rattle-axum) | The routes, extractors, WebSockets, and server under both |
+| [rattle-http](https://github.com/jtrefry/rattle-http), [rattle-json](https://github.com/jtrefry/rattle-json), [rattle-crypto](https://github.com/jtrefry/rattle-crypto), [rattle-postgres](https://github.com/jtrefry/rattle-postgres), [rattle-gzip](https://github.com/jtrefry/rattle-gzip) | The parts, each usable alone |
+| [rattle-trail](https://github.com/jtrefry/rattle-trail) | A multiplayer 3D game built on all of it |
+
+To work on this library, start with [AGENTS.md](AGENTS.md), and test with `bazel test //...` and `scripts/mutate.sh`. The [architecture](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/README.md) and [coding patterns](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/patterns.md) are shared by the whole family.
+
+The snake at the top is Gemheart, one of the rare ones to be found in [Rattle Trail](https://github.com/jtrefry/rattle-trail).
+
+MIT License. See [LICENSE](LICENSE). An independent project, not affiliated with Anthropic.

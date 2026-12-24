@@ -1,0 +1,26 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! The program in README.md.
+
+#![dialect(Rust)]
+#![never_panics]
+
+use std::process::ExitCode;
+
+use crypto::{hmac_sha256, HmacSha256};
+
+/// Whether a webhook came from someone who knows the secret.
+fn genuine(secret: &[u8], body: &[u8], tag: &[u8]) -> bool {
+    let mut mac = HmacSha256::new(secret);
+    mac.update(body);
+    mac.verify(tag)
+}
+
+fn main() -> ExitCode {
+    let secret = b"a long random secret";
+    let tag = hmac_sha256(secret, b"pay 10");
+    let honest = genuine(secret, b"pay 10", &tag);
+    let forged = genuine(secret, b"pay 99", &tag);
+    if honest && !forged { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
