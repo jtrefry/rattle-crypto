@@ -1,5 +1,4 @@
 #!/bin/bash
-# Copyright 2026 James Trefry
 # SPDX-License-Identifier: MIT
 #
 # Plant one bug at a time and require the tests to catch it. Run from the
