@@ -1,5 +1,4 @@
 #!/bin/bash
-# Copyright 2026 James Trefry
 # SPDX-License-Identifier: MIT
 #
 # Download the published test vectors, check their hashes, and regenerate

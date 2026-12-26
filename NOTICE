@@ -1,5 +1,4 @@
 rattle-crypto
-Copyright 2026 James Trefry
 
 This library ports code from five RustCrypto crates, each licensed under
 "MIT OR Apache-2.0". It uses them under the MIT license, reproduced below

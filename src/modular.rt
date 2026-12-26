@@ -1,4 +1,3 @@
-// Copyright 2026 James Trefry
 // SPDX-License-Identifier: MIT
 
 //! Arithmetic modulo a 256-bit odd number, in Montgomery form.
