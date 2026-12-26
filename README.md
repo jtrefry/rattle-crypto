@@ -5,7 +5,7 @@
 <h1 align="center">rattle-crypto</h1>
 
 <p align="center">
-  <b>Hashes, MACs, and signatures for <a href="https://github.com/anthropics/rattle">Rattle</a>, checked against published test vectors.</b>
+  <b>Hashes, HMAC and signatures for <a href="https://github.com/anthropics/rattle">Rattle</a>, tested against official values.</b>
 </p>
 
 <p align="center">
