@@ -12,5 +12,5 @@
 - Test against published vectors. Regenerate `src/vectors.rt` with `scripts/gen_vectors.py`, which re-checks each one against Python's hashlib.
 - Use the Rust dialect and Bazel. Start each file with `SPDX-License-Identifier: MIT`. Put no copyright notice of our own on anything, and keep every notice of an outside project.
 - A change is done when `bazel test` passes and `scripts/mutate.sh` catches every mutant.
-- Point the README at [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api).
+- Point the README at [rattle-framework-api](https://github.com/jtrefry/rattle-framework-api).
 - Local Bazel builds use sibling clones under the parent folder. Publish with a git tag.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Build rattle-crypto's test vectors from NIST CAVP and RFC texts, plus
+"""Build rattle-framework-crypto's test vectors from NIST CAVP and RFC texts, plus
 SHA3-256 and Keccak-256 references.
 
 Usage: scripts/fetch_vectors.sh, or gen_vectors.py DOWNLOAD_DIR OUTPUT.
