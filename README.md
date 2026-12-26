@@ -1,15 +1,15 @@
 <p align="center">
-  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-crypto: Hashes, MACs, and signatures. Checked against NIST vectors. The picture is of Gemheart, a deep blue rattlesnake among crystals.">
+  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-framework-crypto: Hashes, HMAC and signatures. Tested against official values. The picture is of Gemheart, a deep blue rattlesnake among crystals.">
 </p>
 
-<h1 align="center">rattle-crypto</h1>
+<h1 align="center">rattle-framework-crypto</h1>
 
 <p align="center">
   <b>Hashes, HMAC and signatures for <a href="https://github.com/anthropics/rattle">Rattle</a>, tested against official values.</b>
 </p>
 
 <p align="center">
-  <a href="https://github.com/jtrefry/rattle-crypto/actions/workflows/test.yml"><img src="https://github.com/jtrefry/rattle-crypto/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests"></a>
+  <a href="https://github.com/jtrefry/rattle-framework-crypto/actions/workflows/test.yml"><img src="https://github.com/jtrefry/rattle-framework-crypto/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests"></a>
   <img src="https://img.shields.io/badge/never_panics-proved-12a071" alt="Never panics: proved">
   <img src="https://img.shields.io/badge/status-research_preview-orange" alt="Status: research preview">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
@@ -23,7 +23,7 @@
 
 This library has the cryptography that the other libraries need: hashes, message authentication codes (HMAC), password hashing, and signatures. Each is a plain function that takes bytes and returns bytes.
 
-**Building an app?** Start with a framework: [rattle-web](https://github.com/jtrefry/rattle-web) for websites, or [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api) for JSON APIs. This library is one of the parts they are built from, and you can also use it on its own.
+**Building an app?** Start with a framework: [rattle-framework-web](https://github.com/jtrefry/rattle-framework-web) for websites, or [rattle-framework-api](https://github.com/jtrefry/rattle-framework-api) for JSON APIs. This library is one of the parts they are built from, and you can also use it on its own.
 
 ## Why it is built this way
 
@@ -116,7 +116,7 @@ If you set up your app by hand, add this to `MODULE.bazel`, and add `@rattle_fra
 bazel_dep(name = "rattle_framework_crypto")
 local_path_override(
     module_name = "rattle_framework_crypto",
-    path = "../rattle-crypto",
+    path = "../rattle-framework-crypto",
 )
 ```
 
@@ -130,11 +130,11 @@ You need x86-64 Linux, `git`, `curl`, and [Bazelisk](https://github.com/bazelbui
 mkdir rattle-dev && cd rattle-dev
 git clone https://github.com/anthropics/rattle
 git -C rattle checkout 3237c1496bb7566637d2bacf51c67d8c984d4e56
-git clone https://github.com/jtrefry/rattle-crypto
+git clone https://github.com/jtrefry/rattle-framework-crypto
 
 # Download the compiler, so that you do not have to build it
 mkdir -p rattle/rattle/build
-curl -fsSL -o rattle/rattle/build/rattle https://github.com/jtrefry/rattle-tiny-api/releases/download/rattle-3237c14/rattle
+curl -fsSL -o rattle/rattle/build/rattle https://github.com/jtrefry/rattle-framework-api/releases/download/rattle-3237c14/rattle
 echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle/rattle/build/rattle" | sha256sum -c
 chmod +x rattle/rattle/build/rattle
 ```
@@ -142,7 +142,7 @@ chmod +x rattle/rattle/build/rattle
 Then run all the tests:
 
 ```sh
-cd rattle-crypto
+cd rattle-framework-crypto
 bazel test //...
 ```
 

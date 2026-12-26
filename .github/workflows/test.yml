@@ -12,7 +12,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - name: Check out rattle-crypto
+      - name: Check out rattle-framework-crypto
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Check that we put no copyright notice of our own on anything
@@ -51,7 +51,7 @@ jobs:
         run: |
           mkdir -p rattle-src/rattle/build
           curl -fsSL -o rattle-src/rattle/build/rattle \
-            https://github.com/jtrefry/rattle-tiny-api/releases/download/rattle-3237c14/rattle
+            https://github.com/jtrefry/rattle-framework-api/releases/download/rattle-3237c14/rattle
           echo "${COMPILER_SHA256}  rattle-src/rattle/build/rattle" | sha256sum -c
           chmod +x rattle-src/rattle/build/rattle
 
