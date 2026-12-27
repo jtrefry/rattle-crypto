@@ -4,10 +4,12 @@
 # Plant one bug at a time and require the tests to catch it. Run from the
 # repo root. Mutants build without proofs, for speed; a test failure is what
 # counts. Exits nonzero if any mutant survives or cannot be applied. JOBS
-# mutants run at once, 4 by default, each in its own folder.
+# mutants run at once, 4 by default, each in its own folder. PART=2/3 plants
+# only the second third of them, so that machines can share the work.
 cd "$(dirname "$0")/.."
 base="../.rattle-crypto-mutant"
 JOBS="${JOBS:-4}"
+PART="${PART:-1/1}"
 DC="--disk_cache=$HOME/.cache/bazel-disk"
 
 # Each mutant: file, exact text, replacement, name. Fields are separated by
@@ -24,17 +26,17 @@ mutants=(
   'sha256.rt @@ (e & f) ^ (!e & g) @@ (e & f) ^ (e & g) @@ choice function'
   'sha256.rt @@ (a & b) ^ (a & c) ^ (b & c) @@ (a & b) ^ (a & c) @@ majority function'
   'sha256.rt @@ self.buffered >= BLOCK_LEN - 8 @@ self.buffered > BLOCK_LEN - 8 @@ padding boundary'
-  'sha256.rt @@ block[self.buffered] = 0x80 @@ block[self.buffered] = 0x01 @@ padding bit'
+  'sha256.rt @@ *slot = 0x80; @@ *slot = 0x01; @@ padding bit'
   'sha256.rt @@ .wrapping_mul(8); @@ .wrapping_mul(1); @@ length in bits'
   'sha256.rt @@ self.blocks = self.blocks.wrapping_add(1);\n            self.buffered = 0; @@ self.buffered = 0; @@ block count after a buffered block'
-  'sha256.rt @@ self.blocks = self.blocks.wrapping_add(1);\n            rest = @@ rest = @@ block count for direct blocks'
-  'sha256.rt @@ let take = (BLOCK_LEN - self.buffered).min(rest.len()); @@ let take = (BLOCK_LEN - self.buffered - 1).min(rest.len()); @@ buffer fill'
+  'sha256.rt @@ self.blocks = self.blocks.wrapping_add(1);\n        }\n        self.fill(end); @@ }\n        self.fill(end); @@ block count for direct blocks'
+  'sha256.rt @@ self.buffer.iter_mut().skip(self.buffered) @@ self.buffer.iter_mut() @@ buffer fill'
   'sha256.rt @@ state[7] = state[7].wrapping_add(h); @@ state[7] = h; @@ feed-forward'
   'hmac.rt @@ const IPAD: u8 = 0x36; @@ const IPAD: u8 = 0x37; @@ inner pad'
   'hmac.rt @@ const OPAD: u8 = 0x5c; @@ const OPAD: u8 = 0x5d; @@ outer pad'
   'hmac.rt @@ if key.len() > BLOCK_LEN { @@ if key.len() >= BLOCK_LEN { @@ long key threshold'
   'hmac.rt @@ let ok = ct_eq(&mac, tag); @@ let ok = ct_eq(&mac[..tag.len().min(DIGEST_LEN)], tag); @@ verify accepts a prefix'
-  'pbkdf2.rt @@ index += 1; @@ index += 2; @@ block index'
+  'pbkdf2.rt @@ index = index.wrapping_add(1); @@ index = index.wrapping_add(2); @@ block index'
   'pbkdf2.rt @@ for _ in 1..rounds { @@ for _ in 2..rounds { @@ round count'
   'pbkdf2.rt @@ t[byte] ^= u[byte]; @@ t[byte] = u[byte]; @@ xor of rounds'
   'pbkdf2.rt @@ if rounds == 0 { @@ if rounds == 7 { @@ zero rounds guard'
@@ -55,10 +57,10 @@ mutants=(
   'keccak.rt @@ const RATE: usize = 136; @@ const RATE: usize = 144; @@ keccak rate'
   'keccak.rt @@ const KECCAK_PAD: u8 = 0x01; @@ const KECCAK_PAD: u8 = 0x06; @@ keccak pad byte'
   'keccak.rt @@ block[RATE - 1] ^= 0x80; @@ block[RATE - 1] = 0x80; @@ keccak final pad bit shares a byte'
-  'keccak.rt @@ block[self.buffered] ^= self.pad; @@ block[0] ^= self.pad; @@ keccak pad position'
-  'keccak.rt @@ let take = (RATE - self.buffered).min(rest.len()); @@ let take = (RATE - self.buffered - 1).min(rest.len()); @@ keccak buffer fill'
+  'keccak.rt @@ block.get_mut(self.buffered) @@ block.get_mut(0) @@ keccak pad position'
+  'keccak.rt @@ self.buffer.iter_mut().skip(self.buffered) @@ self.buffer.iter_mut() @@ keccak buffer fill'
   'keccak.rt @@ .copy_from_slice(&self.lanes[index].to_le_bytes()); @@ .copy_from_slice(&self.lanes[index].to_be_bytes()); @@ keccak output byte order'
-  'keccak.rt @@ lanes[index] ^= u64::from_le_bytes([ @@ lanes[index] ^= u64::from_be_bytes([ @@ keccak input byte order'
+  'keccak.rt @@ *lane ^= u64::from_le_bytes([ @@ *lane ^= u64::from_be_bytes([ @@ keccak input byte order'
   'wipe.rt @@ *lane = 0; @@ *lane = *lane; @@ wipe lanes'
   'wipe.rt @@ *byte = 0; @@ *byte = *byte; @@ wipe bytes'
   'wipe.rt @@ *word = 0; @@ *word = *word; @@ wipe words'
@@ -69,7 +71,7 @@ mutants=(
   'sha384.rt @@ e.rotate_right(41) @@ e.rotate_right(42) @@ sha384 big sigma1'
   'sha384.rt @@ a.rotate_right(39) @@ a.rotate_right(38) @@ sha384 big sigma0'
   'sha384.rt @@ rest.len() < BLOCK - 16 @@ rest.len() <= BLOCK - 16 @@ sha384 padding boundary'
-  'sha384.rt @@ tail[rest.len()] = 0x80; @@ tail[rest.len()] = 0x01; @@ sha384 padding bit'
+  'sha384.rt @@ *slot = 0x80; @@ *slot = 0x01; @@ sha384 padding bit'
   'sha384.rt @@ .wrapping_mul(8); @@ .wrapping_mul(1); @@ sha384 length in bits'
   'modular.rt @@ select(mask(borrow & (extra ^ 1)), a, &less) @@ select(mask(borrow), a, &less) @@ reduce ignores the carry'
   'modular.rt @@ ((any | any.wrapping_neg()) >> 63) ^ 1 @@ (any >> 63) ^ 1 @@ zero test'
@@ -104,6 +106,13 @@ mutants=(
   'p256.rt @@ let u1 = ORDER.leave(&ORDER.mul(&z, &inverse)); @@ let u1 = ORDER.leave(&inverse); @@ p256 hash ignored'
   'p256.rt @@ (true, true) => out = out.add(&both), @@ (true, true) => out = out.add(p), @@ p256 shared bit'
 )
+
+# Every mutant belongs to exactly one part.
+picked=()
+for ((at = ${PART%/*} - 1; at < ${#mutants[@]}; at += ${PART#*/})); do
+  picked+=("${mutants[$at]}")
+done
+mutants=("${picked[@]}")
 
 # try_mutant FOLDER MUTANT: print one result line.
 try_mutant() {
