@@ -102,15 +102,19 @@ The proof covers crashes and memory safety, but it cannot show that a hash is th
 
 ## Add it to your app
 
-If you created your app with [rattle-framework](https://github.com/jtrefry/rattle-framework/blob/main/docs/start.md), run this in the app's folder:
+How you add this library depends on how you created the app. An app that you created with the rattle-framework script already has that script in its folder. An app that you set up by hand needs a clone of this library, or the shared instructions on the start page.
+
+### How do I add it with the script?
+
+If you created your app with [rattle-framework](https://github.com/jtrefry/rattle-framework/blob/main/docs/start.md), the script can add this library. It also adds any other libraries that this one needs. Run this in the app's folder:
 
 ```sh
 python3 libs/rattle-framework/scripts/app.py add crypto
 ```
 
-It also adds any other libraries that this one needs.
+### How do I add it from a clone?
 
-If you set up your app by hand, add this to `MODULE.bazel`, and add `@rattle_framework_crypto//:crypto` to the `deps` in `BUILD.bazel`:
+If you set up your app by hand, clone this library so that it sits next to the app. Bazel then needs to know the module name and the folder. Add this to `MODULE.bazel`, and add `@rattle_framework_crypto//:crypto` to the `deps` in `BUILD.bazel`:
 
 ```
 bazel_dep(name = "rattle_framework_crypto")
@@ -120,7 +124,11 @@ local_path_override(
 )
 ```
 
-For the shared registry and clone instructions, see [Start an app](https://github.com/jtrefry/rattle-framework/blob/main/docs/start.md). This library's module is `rattle_framework_crypto`.
+The module name is `rattle_framework_crypto`. The path `../rattle-framework-crypto` points at that clone.
+
+### Where do I find the registry instructions?
+
+The shared registry and clone instructions are on [Start an app](https://github.com/jtrefry/rattle-framework/blob/main/docs/start.md). That page covers the unofficial community registry and how to add a listed library by module name. For this library, the module is `rattle_framework_crypto`.
 
 ## Run the example yourself
 
