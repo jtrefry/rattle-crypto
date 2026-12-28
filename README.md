@@ -120,7 +120,7 @@ local_path_override(
 )
 ```
 
-Rattle does not have a package registry yet, so your app has to list the folder of every library it uses.
+For the shared registry and clone instructions, see [Start an app](https://github.com/jtrefry/rattle-framework/blob/main/docs/start.md). This library's module is `rattle_framework_crypto`.
 
 ## Run the example yourself
 
