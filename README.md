@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="#the-design">The design</a> · <a href="#an-example">Example</a> · <a href="#what-is-included">What is included</a> · <a href="#add-it-to-your-app">Add it to your app</a> · <a href="https://github.com/jtrefry/rattle-framework">All libraries</a>
+  <a href="#the-design">The design</a> · <a href="#an-example">Example</a> · <a href="#what-is-included">What is included</a> · <a href="#how-do-i-add-this-library-to-my-app">How do I add this library to my app?</a> · <a href="https://github.com/jtrefry/rattle-framework">All libraries</a>
 </p>
 
 ## The design
@@ -100,7 +100,7 @@ The proof covers crashes and memory safety, but it cannot show that a hash is th
 
 `scripts/fetch_vectors.sh` downloads the official values, checks them, and writes them to `src/vectors.rt`.
 
-## Add it to your app
+## How do I add this library to my app?
 
 How you add this library depends on how you created the app. An app that you created with the rattle-framework script already has that script in its folder. An app that you set up by hand needs a clone of this library, or the shared instructions on the start page.
 
