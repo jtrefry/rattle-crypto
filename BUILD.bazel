@@ -32,7 +32,10 @@ rattle_test(
 # The program in README.md.
 rattle_binary(
     name = "webhook",
+    # What an app has: the files in proofs/ and specs/ are about this library.
+    proofs = ["//examples/common:proofs/Lib.antt"],
     root = "examples/webhook.rt",
+    specs = [],
     srcs = ["examples/webhook.rt"],
     deps = [
         ":crypto",

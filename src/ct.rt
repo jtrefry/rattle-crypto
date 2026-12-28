@@ -10,7 +10,9 @@ use std::hint::black_box;
 /// secret. For equal lengths every byte is read, and `black_box` keeps the
 /// optimizer from stopping at the first difference. Rattle's threat model
 /// leaves timing out of scope, so this is a best effort, not a proof.
-pub fn ct_eq(left: &[u8], right: &[u8]) -> bool {
+pub fn ct_eq(left: &[u8], right: &[u8]) -> bool
+    ensures { result ≡ true ↔ left.now ≡ right.now }
+{
     if left.len() != right.len() {
         return false;
     }

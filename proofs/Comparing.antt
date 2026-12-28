@@ -1,0 +1,48 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Comparing {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌+◌
+use Rattle.crypto.crate.needs {𝓁} as needs
+from RattleLanguage.Target use address_space
+from native.Bits use bit_or-eq-zero_iff, bit_xor-eq-zero_iff
+from native.List use get_elem?, length, take, take_of_length-le
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- Two texts are the same up to one more byte if they were so far and this byte is the same.
+one_more : (left right : List ℕ) (at x y : ℕ) → get_elem? left at ≡ some x → get_elem? right at ≡ some y
+    → (take (suc at) left ≡ take (suc at) right) ↔ ((take at left ≡ take at right) × (x ≡ y))
+one_more [] _ _ _ _ e _ = absurd (cc only e)
+one_more (_ ∷ _) [] _ _ _ _ e = absurd (cc only e)
+one_more (_ ∷ _) (_ ∷ _) zero _ _ e f = grind only (e, f)
+one_more (_ ∷ left) (_ ∷ right) (suc at) x y e f = let later = one_more left right at x y e f in grind only later
+
+pub ct-ct_eq-loop-index-preserved : needs.ct-ct_eq-loop-index-preserved-goal
+ct-ct_eq-loop-index-preserved k =
+    let left = k.args.left.now in
+    let right = k.args.right.now in
+    let at = k.loop-index.index in
+    let x = k.element-left.value in
+    let y = k.element-right.value in
+    let (_, len, same_len, so_far) = k.loop-index.invariant in
+    let counted : (at + 1) % address_space k.target ≡ suc at =
+      grind (k.loop-index-test.is, k.len-3.range, k.target-width) in
+    let more = one_more left right at x y k.element-left.is k.element-right.is in
+    let mixed = bit_or-eq-zero_iff k.loop-index.diff (bit_xor x y) in
+    let byte = bit_xor-eq-zero_iff x y in
+    (grind only (counted, k.loop-index-test.is), len, same_len,
+      grind only (counted, k.black_box-diff.ensures.value, mixed, byte, more, so_far))
+
+pub ct-ct_eq-returns : needs.ct-ct_eq-returns-goal
+ct-ct_eq-returns k =
+    let left = k.args.left.now in
+    let right = k.args.right.now in
+    let at = k.loop-index.index in
+    let (_, len, same_len, so_far) = k.loop-index.invariant in
+    let whole_left : take at left ≡ left = take_of_length-le left {i = at} (omega only (len, k.loop-index-test.is)) in
+    let whole_right : take at right ≡ right =
+      take_of_length-le right {i = at} (omega only (len, same_len, k.loop-index-test.is)) in
+    grind only (whole_left, whole_right, so_far, k.black_box.ensures.value)
