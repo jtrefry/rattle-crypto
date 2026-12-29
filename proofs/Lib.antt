@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: MIT
 
+pub mod Comparing
+
 -- What the compiler may use to prove that nothing here panics.
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.alloc.specs.Lemmas.Collecting use with_iterators

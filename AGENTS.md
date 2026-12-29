@@ -11,6 +11,7 @@
 - Keep the library proved. Do not add `proved = False` targets.
 - Test against published vectors. Regenerate `src/vectors.rt` with `scripts/gen_vectors.py`, which re-checks each one against Python's hashlib.
 - Use the Rust dialect and Bazel. Start each file with `SPDX-License-Identifier: MIT`. Put no copyright notice of our own on anything, and keep every notice of an outside project.
+- `ct_eq` is proved to be `true` exactly when both sides hold the same bytes. A function that says yes or no about a secret needs a contract for both answers.
 - A change is done when `bazel test` passes and `scripts/mutate.sh` catches every mutant. CI runs both. If you change a line that the script looks for, it says `NOT APPLIED`: change the script too.
 - Point the README at [rattle-framework-api](https://github.com/jtrefry/rattle-framework-api).
 - Local Bazel builds use sibling clones under the parent folder. Publish with a git tag.
