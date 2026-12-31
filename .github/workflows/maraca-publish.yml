@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: MIT
+
+# Publish this library to maraca.dev.
+# A person starts this by hand: Actions, Publish to maraca, Run workflow.
+# The job uses the OIDC publish rights already claimed for this repository.
+name: Publish to maraca
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish:
+    name: Publish rattle_framework_crypto
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out rattle-framework-crypto
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the pinned maraca CLI
+        uses: apenugon/setup-maraca@cdee9e06da878ad3e48e438821ed0b295cae8932
+        with:
+          maraca-version: v0.1.35
+          install-toolchain: "true"
+          run-publish-oidc: "false"
+          cache: "false"
+
+      - name: Check the maraca CLI checksum
+        run: |
+          echo "79341d46bb06755fda537040f57f0b6bbb8cbbe55840c01f021f701450583a64  $HOME/.local/bin/maraca" | sha256sum -c
+          maraca --version
+
+      - name: Check the manifest version matches MODULE.bazel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          module = Path("MODULE.bazel").read_text()
+          m = re.search(r'module\(\s*name\s*=\s*"([^"]+)"\s*,\s*version\s*=\s*"([^"]+)"', module)
+          if not m:
+              raise SystemExit("MODULE.bazel is missing name and version")
+          name, version = m.group(1), m.group(2)
+          text = Path("maraca.toml").read_text()
+          pkg = re.search(r'(?m)^name = "([^"]+)"', text)
+          ver = re.search(r'(?m)^version = "([^"]+)"', text)
+          if not pkg or not ver:
+              raise SystemExit("maraca.toml is missing name or version")
+          if name != "rattle_framework_crypto" or pkg.group(1) != "rattle_framework_crypto":
+              raise SystemExit(f"expected rattle_framework_crypto, MODULE.bazel has {name}, maraca.toml has {pkg.group(1)}")
+          if ver.group(1) != version:
+              raise SystemExit(f"maraca.toml version {ver.group(1)} does not match MODULE.bazel {version}")
+          print(f"publishing {name} {version}")
+          PY
+
+      - name: Publish the MODULE.bazel version
+        run: |
+          set -euo pipefail
+          maraca publish --oidc
