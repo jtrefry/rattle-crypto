@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "rattle_framework_crypto"
+crate_name = "crypto"
+version = "0.4.0"
+edition = "2026"
+kind = "lib"
+description = "Hashes, HMAC and signatures for Rattle, tested against official values (mirror of jtrefry/rattle-framework-crypto)."
+license = "MIT"
+repository = "https://github.com/jtrefry/rattle-framework-crypto"
+keywords = ["framework", "verified", "crypto", "hash", "hmac"]
+const_eval = false
+unproved_tests = ["test_util", "ct-tests", "hmac-tests", "keccak-tests", "p256-tests", "pbkdf2-tests", "secp256k1-tests", "sha256-tests", "sha384-tests", "wipe-tests"]
+
+[toolchain]
+rattle = "0.1.0"
+require_proved = true
+
+[dependencies]
