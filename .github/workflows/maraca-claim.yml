@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: MIT
+
+# Claim the existing unowned maraca.dev seed for this repository.
+# A person starts this by hand: Actions, Claim the maraca seed, Run workflow.
+# The OIDC token comes from this repository. This job does not publish a
+# version and does not replace an existing tarball.
+name: Claim the maraca seed
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  claim:
+    name: Claim rattle_framework_crypto
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out rattle-framework-crypto
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the pinned maraca CLI
+        uses: apenugon/setup-maraca@cdee9e06da878ad3e48e438821ed0b295cae8932
+        with:
+          maraca-version: v0.1.35
+          install-toolchain: "false"
+          run-publish-oidc: "false"
+          cache: "false"
+
+      - name: Check the maraca CLI checksum
+        run: |
+          echo "79341d46bb06755fda537040f57f0b6bbb8cbbe55840c01f021f701450583a64  $HOME/.local/bin/maraca" | sha256sum -c
+          maraca --version
+
+      - name: Claim the existing seed
+        env:
+          SEEDS: rattle_framework_crypto
+        run: |
+          set -euo pipefail
+          JWT=$(curl -fsSL -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://maraca.dev" | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')
+          echo "::add-mask::$JWT"
+          export JWT
+          for seed in $SEEDS; do
+            echo "claiming $seed"
+            BODY=$(python3 -c 'import json,os,sys; print(json.dumps({"token": os.environ["JWT"], "seed": sys.argv[1]}))' "$seed")
+            RESP=$(curl -fsSL -X POST https://maraca.dev/api/v1/auth/oidc/github \
+              -H "Content-Type: application/json" \
+              -d "$BODY")
+            python3 -c 'import json,sys; d=json.load(sys.stdin); seed=sys.argv[1]; print(json.dumps({"repository": d.get("repository"), "allowed_seeds": d.get("allowed_seeds"), "claimed_mirrors": d.get("claimed_mirrors"), "expires_at": d.get("expires_at")}, indent=2)); sys.exit(0 if seed in (d.get("allowed_seeds") or []) else "OIDC exchange did not allow " + seed)' "$seed" <<<"$RESP"
+            PUB=$(curl -fsSL "https://maraca.dev/api/v1/seeds/$seed/trusted-publishers")
+            echo "$PUB"
+            python3 -c 'import json,sys; d=json.load(sys.stdin); repo="jtrefry/rattle-framework-crypto"; ok=any((p.get("repository") or "").lower()==repo for p in d.get("trusted_publishers") or []); sys.exit(0 if ok else "trusted publisher for this repository is missing")' <<<"$PUB"
+          done
