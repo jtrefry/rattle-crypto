@@ -40,13 +40,25 @@ jobs:
           set -euo pipefail
           JWT=$(curl -fsSL -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
             "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://maraca.dev" | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')
+          echo "::add-mask::$JWT"
+          export JWT
           for seed in $SEEDS; do
             echo "claiming $seed"
             BODY=$(python3 -c 'import json,os,sys; print(json.dumps({"token": os.environ["JWT"], "seed": sys.argv[1]}))' "$seed")
             RESP=$(curl -fsSL -X POST https://maraca.dev/api/v1/auth/oidc/github \
               -H "Content-Type: application/json" \
               -d "$BODY")
-            python3 -c 'import json,sys; d=json.load(sys.stdin); d.pop("token", None); print(json.dumps({k:d[k] for k in d if k!="token"}, indent=2))' <<<"$RESP"
+            python3 -c 'import json,sys
+d=json.load(sys.stdin)
+seed=sys.argv[1]
+print(json.dumps({
+  "repository": d.get("repository"),
+  "allowed_seeds": d.get("allowed_seeds"),
+  "claimed_mirrors": d.get("claimed_mirrors"),
+  "expires_at": d.get("expires_at"),
+}, indent=2))
+if seed not in (d.get("allowed_seeds") or []):
+    sys.exit("OIDC exchange did not allow " + seed)' "$seed" <<<"$RESP"
             PUB=$(curl -fsSL "https://maraca.dev/api/v1/seeds/$seed/trusted-publishers")
             echo "$PUB"
             python3 -c 'import json,sys; d=json.load(sys.stdin); repo="jtrefry/rattle-framework-crypto";
