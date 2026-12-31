@@ -2,7 +2,8 @@
 
 # Publish this library to maraca.dev.
 # A person starts this by hand: Actions, Publish to maraca, Run workflow.
-# The job uses the OIDC publish rights already claimed for this repository.
+# The job installs the pinned Rattle compiler and Bazel, then uses the
+# OIDC publish rights already claimed for this repository.
 name: Publish to maraca
 
 on:
@@ -20,11 +21,43 @@ jobs:
       - name: Check out rattle-framework-crypto
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Check out Rattle
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: anthropics/rattle
+          ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          path: rattle-src
+
+      - name: Install Bazelisk
+        env:
+          BAZELISK_SHA256: fd8fdff418a1758887520fa42da7e6ae39aefc788cf5e7f7bb8db6934d279fc4
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL -o "$HOME/bin/bazel" https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64
+          echo "${BAZELISK_SHA256}  $HOME/bin/bazel" | sha256sum -c
+          chmod +x "$HOME/bin/bazel"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          "$HOME/bin/bazel" --version
+
+      - name: Install the prebuilt compiler
+        env:
+          COMPILER_SHA256: f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+        run: |
+          mkdir -p rattle-src/rattle/build
+          curl -fsSL -o rattle-src/rattle/build/rattle \
+            https://github.com/jtrefry/rattle-framework-api/releases/download/rattle-3237c14/rattle
+          echo "${COMPILER_SHA256}  rattle-src/rattle/build/rattle" | sha256sum -c
+          chmod +x rattle-src/rattle/build/rattle
+
+      - name: Lay out sibling clones
+        run: |
+          mv rattle-src ../rattle
+
       - name: Install the pinned maraca CLI
         uses: apenugon/setup-maraca@cdee9e06da878ad3e48e438821ed0b295cae8932
         with:
           maraca-version: v0.1.35
-          install-toolchain: "true"
+          install-toolchain: "false"
           run-publish-oidc: "false"
           cache: "false"
 
@@ -32,6 +65,20 @@ jobs:
         run: |
           echo "79341d46bb06755fda537040f57f0b6bbb8cbbe55840c01f021f701450583a64  $HOME/.local/bin/maraca" | sha256sum -c
           maraca --version
+
+      - name: Check the pinned compiler is the active toolchain
+        env:
+          COMPILER_SHA256: f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+        run: |
+          set -euo pipefail
+          export MARACA_RATTLE_DIR
+          MARACA_RATTLE_DIR="$(cd ../rattle/rattle && pwd)"
+          echo "MARACA_RATTLE_DIR=$MARACA_RATTLE_DIR" >> "$GITHUB_ENV"
+          test -x "$MARACA_RATTLE_DIR/build/rattle"
+          echo "${COMPILER_SHA256}  $MARACA_RATTLE_DIR/build/rattle" | sha256sum -c
+          command -v bazel
+          bazel --version
+          maraca toolchain active || true
 
       - name: Check the manifest version matches MODULE.bazel
         run: |
@@ -55,6 +102,17 @@ jobs:
               raise SystemExit(f"maraca.toml version {ver.group(1)} does not match MODULE.bazel {version}")
           print(f"publishing {name} {version}")
           PY
+
+      - name: Refuse to republish a seed that is already 0.4.0
+        run: |
+          set -euo pipefail
+          name="rattle_framework_crypto"
+          latest=$(curl -fsSL "https://maraca.dev/api/v1/seeds/${name}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("latest_version",""))')
+          echo "${name} latest_version ${latest}"
+          if [ "${latest}" = "0.4.0" ]; then
+            echo "${name} is already 0.4.0"
+            exit 1
+          fi
 
       - name: Publish the MODULE.bazel version
         run: |
