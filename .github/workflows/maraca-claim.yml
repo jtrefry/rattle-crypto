@@ -49,20 +49,8 @@ jobs:
             RESP=$(curl -fsSL -X POST https://maraca.dev/api/v1/auth/oidc/github \
               -H "Content-Type: application/json" \
               -d "$BODY")
-            python3 -c 'import json,sys
-d=json.load(sys.stdin)
-seed=sys.argv[1]
-print(json.dumps({
-  "repository": d.get("repository"),
-  "allowed_seeds": d.get("allowed_seeds"),
-  "claimed_mirrors": d.get("claimed_mirrors"),
-  "expires_at": d.get("expires_at"),
-}, indent=2))
-if seed not in (d.get("allowed_seeds") or []):
-    sys.exit("OIDC exchange did not allow " + seed)' "$seed" <<<"$RESP"
+            python3 -c 'import json,sys; d=json.load(sys.stdin); seed=sys.argv[1]; print(json.dumps({"repository": d.get("repository"), "allowed_seeds": d.get("allowed_seeds"), "claimed_mirrors": d.get("claimed_mirrors"), "expires_at": d.get("expires_at")}, indent=2)); sys.exit(0 if seed in (d.get("allowed_seeds") or []) else "OIDC exchange did not allow " + seed)' "$seed" <<<"$RESP"
             PUB=$(curl -fsSL "https://maraca.dev/api/v1/seeds/$seed/trusted-publishers")
             echo "$PUB"
-            python3 -c 'import json,sys; d=json.load(sys.stdin); repo="jtrefry/rattle-framework-crypto";
-ok=any((p.get("repository") or "").lower()==repo for p in d.get("trusted_publishers") or []);
-sys.exit(0 if ok else "trusted publisher for this repository is missing")' <<<"$PUB"
+            python3 -c 'import json,sys; d=json.load(sys.stdin); repo="jtrefry/rattle-framework-crypto"; ok=any((p.get("repository") or "").lower()==repo for p in d.get("trusted_publishers") or []); sys.exit(0 if ok else "trusted publisher for this repository is missing")' <<<"$PUB"
           done
