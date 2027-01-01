@@ -1,0 +1,9 @@
+-- SPDX-License-Identifier: MIT
+
+from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌∷◌
+
+-- The same number of bytes or words, each of them zero.
+abbrev pub zeroed : List ℕ → List ℕ
+zeroed [] = []
+zeroed (_ ∷ rest) = 0 ∷ zeroed rest

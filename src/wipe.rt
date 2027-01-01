@@ -10,28 +10,32 @@
 use std::hint::black_box;
 
 /// Zero `bytes` when a secret is no longer needed. Best effort: see above.
-pub fn zeroize(bytes: &mut [u8]) {
+#[total]
+pub fn zeroize(bytes: &mut [u8])
+    ensures { bytes.new ≡ specs.zeroed bytes.old }
+{
     wipe_bytes(bytes);
 }
 
-pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
-    for byte in bytes.iter_mut() {
-        *byte = 0;
-    }
+#[total]
+pub(crate) fn wipe_bytes(bytes: &mut [u8])
+    ensures { bytes.new ≡ specs.zeroed bytes.old }
+{
+    bytes.fill(0);
     black_box(bytes);
 }
 
-pub(crate) fn wipe_words(words: &mut [u32]) {
-    for word in words.iter_mut() {
-        *word = 0;
-    }
+pub(crate) fn wipe_words(words: &mut [u32])
+    ensures { words.new ≡ specs.zeroed words.old }
+{
+    words.fill(0);
     black_box(words);
 }
 
-pub(crate) fn wipe_lanes(lanes: &mut [u64]) {
-    for lane in lanes.iter_mut() {
-        *lane = 0;
-    }
+pub(crate) fn wipe_lanes(lanes: &mut [u64])
+    ensures { lanes.new ≡ specs.zeroed lanes.old }
+{
+    lanes.fill(0);
     black_box(lanes);
 }
 
