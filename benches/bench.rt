@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT
+
+//! How long the main functions take. `maraca bench` builds and runs this
+//! program, and reads the lines that it prints:
+//! `BENCH <function> <nanoseconds for one call> <MB per second>`.
+
+#![dialect(Rust)]
+
+use std::hint::black_box;
+use std::time::Instant;
+
+use crypto::{ct_eq, hmac_sha256, keccak256, pbkdf2_sha256, recover_secp256k1, sha256, sha384, verify_p256, SigningKey};
+
+const ROUNDS: u32 = 7;
+
+/// The fastest of some rounds, since everything else on the computer can only
+/// make a round slower.
+fn measure(name: &str, calls: u32, bytes: usize, work: impl Fn()) {
+    let mut best = f64::MAX;
+    for _ in 0..ROUNDS {
+        let start = Instant::now();
+        for _ in 0..calls {
+            work();
+        }
+        let each = start.elapsed().as_nanos() as f64 / calls as f64;
+        if each < best {
+            best = each;
+        }
+    }
+    println!("BENCH {name} {best:.1} {:.1}", bytes as f64 * 1000.0 / best);
+}
+
+fn main() {
+    let data: Vec<u8> = (0..4096usize).map(|at| (at % 251) as u8).collect();
+    let size = data.len();
+    measure("sha256", 1_000, size, || {
+        black_box(sha256(black_box(&data)));
+    });
+    measure("sha384", 1_000, size, || {
+        black_box(sha384(black_box(&data)));
+    });
+    measure("keccak256", 1_000, size, || {
+        black_box(keccak256(black_box(&data)));
+    });
+    measure("hmac_sha256", 1_000, size, || {
+        black_box(hmac_sha256(b"a key of any length", black_box(&data)));
+    });
+    measure("ct_eq", 1_000, size, || {
+        black_box(ct_eq(black_box(&data), black_box(&data)));
+    });
+    measure("pbkdf2_sha256_1000_rounds", 10, 32, || {
+        let mut out = [0u8; 32];
+        black_box(pbkdf2_sha256(b"password", b"salt", 1_000, &mut out).is_ok());
+        black_box(out);
+    });
+
+    let hash = sha256(b"a message");
+    if let Some(key) = SigningKey::new(&sha256(b"a secret")) {
+        measure("sign", 10, 32, || {
+            black_box(key.sign(black_box(&hash)));
+        });
+        let signed = key.sign(&hash);
+        measure("recover_secp256k1", 10, 64, || {
+            black_box(recover_secp256k1(black_box(&hash), &signed.bytes, signed.odd));
+        });
+    }
+    // The generator of P-256 is a valid public key.
+    let public: [u8; 64] = [
+        0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d,
+        0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96, 0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a,
+        0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb,
+        0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
+    ];
+    // r = 1 and s = 1, in DER. It is not a valid signature, but it takes as long to check.
+    let der = [0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01];
+    measure("verify_p256", 10, 64, || {
+        black_box(verify_p256(black_box(&public), b"a message", &der));
+    });
+}

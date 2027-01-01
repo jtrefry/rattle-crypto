@@ -61,9 +61,9 @@ mutants=(
   'keccak.rt @@ self.buffer.iter_mut().skip(self.buffered) @@ self.buffer.iter_mut() @@ keccak buffer fill'
   'keccak.rt @@ .copy_from_slice(&self.lanes[index].to_le_bytes()); @@ .copy_from_slice(&self.lanes[index].to_be_bytes()); @@ keccak output byte order'
   'keccak.rt @@ *lane ^= u64::from_le_bytes([ @@ *lane ^= u64::from_be_bytes([ @@ keccak input byte order'
-  'wipe.rt @@ *lane = 0; @@ *lane = *lane; @@ wipe lanes'
-  'wipe.rt @@ *byte = 0; @@ *byte = *byte; @@ wipe bytes'
-  'wipe.rt @@ *word = 0; @@ *word = *word; @@ wipe words'
+  'wipe.rt @@ lanes.fill(0); @@ lanes.fill(1); @@ wipe lanes'
+  'wipe.rt @@ bytes.fill(0); @@ bytes.fill(1); @@ wipe bytes'
+  'wipe.rt @@ words.fill(0); @@ words.fill(1); @@ wipe words'
   'sha384.rt @@ 0x428a2f98d728ae22, @@ 0x428a2f98d728ae23, @@ sha384 round constant K[0]'
   'sha384.rt @@ 0xcbbb9d5dc1059ed8, @@ 0xcbbb9d5dc1059ed9, @@ sha384 initial state'
   'sha384.rt @@ a.rotate_right(1) ^ @@ a.rotate_right(2) ^ @@ sha384 schedule sigma0'
@@ -119,7 +119,7 @@ try_mutant() {
   local work="$1" m="$2" name
   name="${m##* @@ }"
   rm -rf "$work" && mkdir "$work"
-  cp -r BUILD.bazel MODULE.bazel .bazelrc .bazelversion src "$work"/
+  cp -r BUILD.bazel MODULE.bazel .bazelrc .bazelversion specs src "$work"/
   if ! python3 -I - "$work/src" "$m" <<'PY'
 import sys
 from pathlib import Path

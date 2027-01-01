@@ -23,11 +23,6 @@ const RATE: usize = 136;
 /// Keccak padding: the first pad bit only.
 const KECCAK_PAD: u8 = 0x01;
 
-/// FIPS 202 SHA-3 padding: the `01` domain bits, then the first pad bit.
-/// Used only to check the sponge against SHA3-256 references.
-#[cfg(test)]
-const SHA3_PAD: u8 = 0x06;
-
 /// Iota round constants, FIPS 202 section 3.2.5.
 const RC: [u64; 24] = [
     0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
@@ -198,6 +193,10 @@ mod tests {
     use super::*;
     use crate::test_util::{from_hex, hex};
     use crate::vectors::{KECCAK256_KNOWN, KECCAK256_SWEEP, SHA3_256_KNOWN, SHA3_256_SWEEP};
+
+    /// FIPS 202 SHA-3 padding: the `01` domain bits, then the first pad bit.
+    /// It checks the sponge against SHA3-256 references.
+    const SHA3_PAD: u8 = 0x06;
 
     fn sha3_256(data: &[u8]) -> [u8; KECCAK256_LEN] {
         let mut sponge = Sponge::new(SHA3_PAD);

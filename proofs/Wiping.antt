@@ -1,0 +1,26 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Wiping {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.crypto.crate.needs {𝓁} as needs
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Auto use with_lists
+from Rattle.crypto.specs use zeroed
+from native.List use length, replicate
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- As many zeros as there were items.
+zeros_are : (items : List ℕ) → replicate (length items) 0 ≡ zeroed items
+unfolding replicate
+zeros_are [] = refl
+zeros_are (_ ∷ rest) = grind (zeros_are rest)
+
+pub wipe-wipe_bytes-returns : needs.wipe-wipe_bytes-returns-goal
+wipe-wipe_bytes-returns k = grind (with_lists, zeros_are k.args.bytes.old)
+
+pub wipe-wipe_words-returns : needs.wipe-wipe_words-returns-goal
+wipe-wipe_words-returns k = grind (with_lists, zeros_are k.args.words.old)
+
+pub wipe-wipe_lanes-returns : needs.wipe-wipe_lanes-returns-goal
+wipe-wipe_lanes-returns k = grind (with_lists, zeros_are k.args.lanes.old)
