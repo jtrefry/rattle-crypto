@@ -103,18 +103,46 @@ jobs:
           print(f"publishing {name} {version}")
           PY
 
-      - name: Refuse to republish a seed that is already 0.4.0
+      - name: Compare the live maraca version to MODULE.bazel
+        id: live
         run: |
           set -euo pipefail
-          name="rattle_framework_crypto"
-          latest=$(curl -fsSL "https://maraca.dev/api/v1/seeds/${name}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("latest_version",""))')
-          echo "${name} latest_version ${latest}"
-          if [ "${latest}" = "0.4.0" ]; then
-            echo "${name} is already 0.4.0"
-            exit 1
-          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          module = Path("MODULE.bazel").read_text()
+          match = re.search(r'module\(\s*name\s*=\s*"([^"]+)"\s*,\s*version\s*=\s*"([^"]+)"', module)
+          if not match:
+              raise SystemExit("MODULE.bazel is missing name and version")
+          name, version = match.group(1), match.group(2)
+          import subprocess
+          fetched = subprocess.run(
+              ["curl", "-sS", "-o", "/tmp/maraca-seed.json", "-w", "%{http_code}", f"https://maraca.dev/api/v1/seeds/{name}"],
+              check=True,
+              capture_output=True,
+              text=True,
+          )
+          code = fetched.stdout.strip()
+          latest = ""
+          if code == "200":
+              latest = json.loads(Path("/tmp/maraca-seed.json").read_text()).get("latest_version") or ""
+          elif code != "404":
+              raise SystemExit(f"maraca {name} returned HTTP {code}")
+          print(f"{name} MODULE.bazel {version} maraca {latest or 'missing'}")
+          skip = latest == version
+          if skip:
+              print(f"{name} is already {version}")
+          out = os.environ["GITHUB_OUTPUT"]
+          with open(out, "a", encoding="utf-8") as fh:
+              fh.write(f"skip={'true' if skip else 'false'}\n")
+              fh.write(f"version={version}\n")
+          PY
 
       - name: Publish the MODULE.bazel version
+        if: steps.live.outputs.skip != 'true'
         run: |
           set -euo pipefail
           maraca publish --oidc
