@@ -103,14 +103,15 @@ jobs:
           print(f"publishing {name} {version}")
           PY
 
-      - name: Refuse to republish a seed that is already 0.4.0
+      - name: Refuse to republish a version that is already listed
         run: |
           set -euo pipefail
           name="rattle_framework_crypto"
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' maraca.toml | head -1)
           latest=$(curl -fsSL "https://maraca.dev/api/v1/seeds/${name}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("latest_version",""))')
           echo "${name} latest_version ${latest}"
-          if [ "${latest}" = "0.4.0" ]; then
-            echo "${name} is already 0.4.0"
+          if [ "${latest}" = "${version}" ]; then
+            echo "${name} is already ${version}"
             exit 1
           fi
 
