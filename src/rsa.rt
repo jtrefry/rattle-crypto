@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MIT
+
+//! Checking RSA signatures (RFC 8017): PKCS #1 v1.5 and PSS.
+//!
+//! Many certificates are signed with RSA. This only checks signatures, so there
+//! is no private key here, and nothing has to take the same time for every
+//! input.
+//!
+//! Most mistakes in checking RSA came from taking apart what the signature
+//! holds, and being too kind about what was found. For PKCS #1 v1.5 this does it
+//! the other way round: it makes the one right text, and compares all of it.
+
+use crate::hash::{Hash, Hasher};
+use crate::modular::{from_bytes, small, write_bytes, Limbs, Modulus};
+use crate::weierstrass::below;
+
+/// A public key of 2048 to 8192 bits.
+#[derive(Clone, Copy)]
+pub struct RsaPublicKey<'a> {
+    modulus: &'a [u8],
+    bits: usize,
+    exponent: u64,
+}
+
+impl<'a> RsaPublicKey<'a> {
+    /// A key from its two numbers, big-endian and with no zeros in front.
+    ///
+    /// It is `None` for a modulus that is even or has fewer than 2048 or more than
+    /// 8192 bits, and for an exponent that is even, below 3, or has more than 33
+    /// bits. Ring and webpki draw the same lines. Keys with an exponent of 1 would
+    /// accept anything, and a long exponent would only serve to keep a server busy.
+    pub fn new(modulus: &'a [u8], exponent: &[u8]) -> Option<RsaPublicKey<'a>> {
+        let (first, last) = (*modulus.first()?, *modulus.last()?);
+        if first == 0 || last & 1 == 0 || modulus.len() < 256 || modulus.len() > 1024 {
+            return None;
+        }
+        let bits = (modulus.len() * 8).saturating_sub(first.leading_zeros() as usize);
+        if bits < 2048 || *exponent.first()? == 0 || exponent.len() > 5 {
+            return None;
+        }
+        let [exponent]: Limbs<1> = from_bytes(exponent);
+        if exponent & 1 == 0 || exponent < 3 || exponent >> 33 != 0 {
+            return None;
+        }
+        Some(RsaPublicKey { modulus, bits, exponent })
+    }
+
+    /// Whether `signature` is this key's signature over `message`, in the form
+    /// PKCS #1 v1.5.
+    pub fn verify_pkcs1(&self, hash: Hash, message: &[u8], signature: &[u8]) -> bool {
+        let Some(found) = self.open(signature) else {
+            return false;
+        };
+        // 0, 1, as many 0xff as fit, 0, the hash's name in DER, and the hash.
+        let (name, digest) = (name_of(hash), hash.digest(message));
+        let mut right = vec![0xffu8; found.len().saturating_sub(name.len() + 1 + digest.as_slice().len())];
+        if let [zero, one, ..] = &mut right[..] {
+            *zero = 0;
+            *one = 1;
+        }
+        right.push(0);
+        right.extend_from_slice(name);
+        right.extend_from_slice(digest.as_slice());
+        found == right
+    }
+
+    /// Whether `signature` is this key's signature over `message`, in the form
+    /// PSS. The mask uses the same hash, and the salt is as long as a digest, as
+    /// TLS 1.3 and certificates have it.
+    pub fn verify_pss(&self, hash: Hash, message: &[u8], signature: &[u8]) -> bool {
+        let Some(found) = self.open(signature) else {
+            return false;
+        };
+        // The text is one bit shorter than the modulus. If that leaves the first
+        // byte with no bits at all, it isn't part of the text.
+        let unused = (8 - (self.bits.wrapping_sub(1)) % 8) % 8;
+        let mut text = &found[..];
+        if self.bits % 8 == 1 {
+            let [0, rest @ ..] = text else {
+                return false;
+            };
+            text = rest;
+        }
+        let [text @ .., 0xbc] = text else {
+            return false;
+        };
+        let digest_len = hash.digest_len();
+        let Some((masked, digest)) = text.split_at_checked(text.len().saturating_sub(digest_len)) else {
+            return false;
+        };
+        let keep = 0xffu8 >> (unused as u32 % 8);
+        if masked.first().map_or(true, |byte| *byte & !keep != 0) {
+            return false;
+        }
+        let mut block = unmask(hash, digest, masked);
+        if let Some(byte) = block.first_mut() {
+            *byte &= keep;
+        }
+        // Zeros, a one, and the salt.
+        let Some((padding, salt)) = block.split_at_checked(block.len().saturating_sub(digest_len)) else {
+            return false;
+        };
+        let [zeros @ .., 1] = padding else {
+            return false;
+        };
+        if zeros.iter().any(|byte| *byte != 0) {
+            return false;
+        }
+        let mut again = Hasher::new(hash);
+        again.update(&[0; 8]);
+        again.update(hash.digest(message).as_slice());
+        again.update(salt);
+        again.finalize().as_slice() == digest
+    }
+
+    /// The text that was signed: as many bytes as the modulus has. It is `None`
+    /// for a signature of another length, or that isn't below the modulus.
+    fn open(&self, signature: &[u8]) -> Option<Vec<u8>> {
+        if signature.len() != self.modulus.len() {
+            return None;
+        }
+        // The smallest of these sizes that holds the modulus.
+        match signature.len() {
+            0..=256 => self.power::<32>(signature),
+            257..=384 => self.power::<48>(signature),
+            385..=512 => self.power::<64>(signature),
+            _ => self.power::<128>(signature),
+        }
+    }
+
+    fn power<const N: usize>(&self, signature: &[u8]) -> Option<Vec<u8>> {
+        let modulus = Modulus::<N>::new(&from_bytes(self.modulus), self.bits)?;
+        let base = from_bytes(signature);
+        if !below(&base, &modulus) {
+            return None;
+        }
+        let result = modulus.leave(&modulus.pow(&modulus.enter(&base), &[self.exponent]));
+        let mut out = vec![0u8; signature.len()];
+        write_bytes(&result, &mut out);
+        Some(out)
+    }
+}
+
+/// The start of a PKCS #1 v1.5 text: a DER header with the name of the hash
+/// (RFC 8017, section 9.2). The one without the NULL is not accepted.
+fn name_of(hash: Hash) -> &'static [u8] {
+    match hash {
+        Hash::Sha256 => &[
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04,
+            0x20,
+        ],
+        Hash::Sha384 => &[
+            0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04,
+            0x30,
+        ],
+        Hash::Sha512 => &[
+            0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04,
+            0x40,
+        ],
+    }
+}
+
+/// `masked` with the mask taken off that MGF1 makes from `seed`.
+fn unmask(hash: Hash, seed: &[u8], masked: &[u8]) -> Vec<u8> {
+    let mut out = masked.to_vec();
+    let mut counter = 0u32;
+    for piece in out.chunks_mut(hash.digest_len()) {
+        let mut hasher = Hasher::new(hash);
+        hasher.update(seed);
+        hasher.update(&counter.to_be_bytes());
+        for (byte, mask) in piece.iter_mut().zip(hasher.finalize().as_slice()) {
+            *byte ^= *mask;
+        }
+        counter = counter.wrapping_add(1);
+    }
+    out
+}
+
+impl<const N: usize> Modulus<N> {
+    /// The constants for a modulus that is only known while the program runs, with
+    /// this many bits. `None` if it is even.
+    fn new(m: &Limbs<N>, bits: usize) -> Option<Modulus<N>> {
+        let low = *m.first()?;
+        // Each round doubles how many of the lowest bits are right, and an odd
+        // number is its own inverse in the lowest three.
+        let mut inverse = low;
+        for _ in 0..5 {
+            inverse = inverse.wrapping_mul(2u64.wrapping_sub(low.wrapping_mul(inverse)));
+        }
+        let inv = inverse.wrapping_neg();
+        if low.wrapping_mul(inv) != u64::MAX {
+            return None;
+        }
+        let mut modulus = Modulus { m: *m, r2: [0; N], one: [0; N], inv };
+        // Start with the modulus's highest bit alone, which is below it, and double
+        // it until it is 2^(64 * N).
+        let top = bits.checked_sub(1)?;
+        *modulus.one.get_mut(top / 64)? = 1 << (top % 64);
+        let size = N.checked_mul(64)?;
+        for _ in top..size {
+            modulus.one = modulus.add(&modulus.one, &modulus.one);
+        }
+        // Two to the power of 64 * N, in Montgomery form.
+        modulus.r2 = modulus.pow(&modulus.add(&modulus.one, &modulus.one), &[size as u64]);
+        Some(modulus)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{answers, from_hex, hash_of};
+
+    fn wycheproof(pss: bool, text: &'static str) {
+        for [bits, modulus, exponent, message, signature, valid] in answers(text) {
+            let hash = hash_of(bits.parse().unwrap());
+            let (modulus, exponent) = (from_hex(modulus), from_hex(exponent));
+            let strip = |bytes: &[u8]| bytes.iter().copied().skip_while(|byte| *byte == 0).collect::<Vec<u8>>();
+            let (modulus, exponent) = (strip(&modulus), strip(&exponent));
+            let key = RsaPublicKey::new(&modulus, &exponent).unwrap();
+            let (message, signature) = (from_hex(message), from_hex(signature));
+            let as_pss = key.verify_pss(hash, &message, &signature);
+            let as_pkcs1 = key.verify_pkcs1(hash, &message, &signature);
+            let (this, other) = if pss { (as_pss, as_pkcs1) } else { (as_pkcs1, as_pss) };
+            assert_eq!(this, valid == "1");
+            // Some of the ones to refuse are good signatures of the other form.
+            assert!(!this || !other);
+        }
+    }
+
+    #[test]
+    fn wycheproof_pkcs1() {
+        wycheproof(false, include_str!("answers/rsa_pkcs1.txt"));
+    }
+
+    #[test]
+    fn wycheproof_pss() {
+        wycheproof(true, include_str!("answers/rsa_pss.txt"));
+    }
+
+    #[test]
+    fn the_constants_for_a_modulus() {
+        // P-256's moduli have their constants written out.
+        for known in [&crate::p256::P256.field, &crate::p256::P256.order] {
+            let made = Modulus::new(&known.m, 256).unwrap();
+            assert_eq!((made.r2, made.one, made.inv), (known.r2, known.one, known.inv));
+        }
+        // The same number with more limbs than it needs.
+        let mut wide = [0u64; 6];
+        wide[..4].copy_from_slice(&crate::p256::P256.field.m);
+        let made = Modulus::new(&wide, 256).unwrap();
+        assert_eq!(made.leave(&made.mul(&made.enter(&small(12)), &made.enter(&small(13)))), small(156));
+        wide[0] = 2;
+        assert!(Modulus::new(&wide, 256).is_none());
+        assert!(Modulus::<0>::new(&[], 0).is_none());
+    }
+
+    #[test]
+    fn weak_keys_are_refused() {
+        let mut modulus = vec![0xffu8; 256];
+        let allowed = |modulus: &[u8], exponent: &[u8]| RsaPublicKey::new(modulus, exponent).is_some();
+        assert!(allowed(&modulus, &[1, 0, 1]));
+        assert!(allowed(&modulus, &[3]));
+        assert!(allowed(&modulus, &[1, 0xff, 0xff, 0xff, 0xff]));
+        for exponent in [&[][..], &[0], &[1], &[2], &[4], &[0, 3], &[2, 0, 0, 0, 1], &[1, 0, 0, 0, 0, 1]] {
+            assert!(!allowed(&modulus, exponent));
+        }
+        modulus[255] = 0xfe;
+        assert!(!allowed(&modulus, &[3]));
+        modulus[255] = 0xff;
+        modulus[0] = 0x80;
+        assert!(allowed(&modulus, &[3]));
+        modulus[0] = 0x7f;
+        assert!(!allowed(&modulus, &[3]));
+        modulus[0] = 0;
+        assert!(!allowed(&modulus, &[3]));
+        assert!(!allowed(&[0xff; 255], &[3]));
+        assert!(allowed(&[0xff; 1024], &[3]));
+        assert!(!allowed(&[0xff; 1025], &[3]));
+        assert!(!allowed(&[], &[3]));
+    }
+}

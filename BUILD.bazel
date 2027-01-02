@@ -23,6 +23,7 @@ rattle_library(
         "p384-tests",
         "pbkdf2-tests",
         "poly1305-tests",
+        "rsa-tests",
         "secp256k1-tests",
         "sha256-tests",
         "sha512-tests",
