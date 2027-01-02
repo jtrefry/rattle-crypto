@@ -242,6 +242,12 @@ for m in "${picked[@]}"; do
   if [[ "${m##* @@ }" == *"$ONLY"* ]]; then mutants+=("$m"); fi
 done
 
+# recheck MODULE: check the proofs of one module, which takes seconds. The whole
+# library would take many minutes, and the other modules don't change.
+recheck() {
+  timeout 900 bazel run //:crypto.dev $DC --color=no --curses=no -- --only "$1"
+}
+
 # try_mutant FOLDER MUTANT: print one result line.
 try_mutant() {
   local work="$1" m="$2" name
@@ -266,18 +272,31 @@ PY
   cp "$work/BUILD.bazel" "$work/proved"
   sed -i '/^ *proved = False,$/d; s/^\(rattle_library\|rattle_test\)(/\1(\n    proved = False,/' "$work/BUILD.bazel"
   if [[ "$name" == "proof: "* ]]; then
-    # It has to build without the proofs, so that nothing else is wrong with it.
+    local module="${m%%.rt @@ *}"
+    # It has to build without the proofs, so that nothing else is wrong with it,
+    # and without the mistake, the same check has to pass.
     if ! (cd "$work" && timeout 900 bazel build //:crypto $DC > "$work.log" 2>&1); then
       echo "BUILD ERROR  $name"
       grep -m3 "^error" "$work.log"
-    elif (cd "$work" && mv proved BUILD.bazel && timeout 900 bazel build //:crypto $DC > "$work.log" 2>&1); then
+      return
+    fi
+    cp "$work/src/$module.rt" "$work/mistake"
+    cp "src/$module.rt" "$work/src/"
+    mv "$work/proved" "$work/BUILD.bazel"
+    if ! (cd "$work" && recheck "$module" > "$work.log" 2>&1); then
+      echo "BUILD ERROR  $name"
+      grep -m3 "^error\|^ERROR" "$work.log"
+      return
+    fi
+    mv "$work/mistake" "$work/src/$module.rt"
+    if (cd "$work" && recheck "$module" > "$work.log" 2>&1); then
       echo "SURVIVED     $name"
     elif grep -q "^error" "$work.log"; then
       echo "caught       $name"
       if [ -n "$WHY" ]; then grep -m1 -A3 "^error" "$work.log"; fi
     else
       echo "BUILD ERROR  $name"
-      grep -m3 "^ERROR" "$work.log"
+      grep -m3 "^error\|^ERROR" "$work.log"
     fi
     return
   fi

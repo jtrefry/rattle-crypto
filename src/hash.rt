@@ -69,8 +69,8 @@ impl Digest {
         self.bytes.get(..self.len).unwrap_or(&[])
     }
 
-    /// The same, to write to.
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+    /// The same, to write to. [`hkdf_expand`](crate::hkdf_expand) fills it.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
         self.bytes.get_mut(..self.len).unwrap_or(&mut [])
     }
 
