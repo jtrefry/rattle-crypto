@@ -8,11 +8,14 @@
 //! and Batina (2015) for `a = -3`, which have no special cases, so doubling,
 //! the identity, and opposite points all take the same path.
 
-use crate::modular::{bit, from_bytes, is_equal, is_zero, subtract, Limbs, Modulus, ZERO};
+use crate::modular::{bit, from_bytes, is_equal, is_zero, subtract, Modulus};
 use crate::sha256::sha256;
 
+type Limbs = crate::modular::Limbs<4>;
+const ZERO: Limbs = [0; 4];
+
 /// The field prime, `2^256 - 2^224 + 2^192 + 2^96 - 1`.
-const FIELD: Modulus = Modulus {
+const FIELD: Modulus<4> = Modulus {
     m: [0xffffffffffffffff, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001],
     r2: [0x0000000000000003, 0xfffffffbffffffff, 0xfffffffffffffffe, 0x00000004fffffffd],
     one: [0x0000000000000001, 0xffffffff00000000, 0xffffffffffffffff, 0x00000000fffffffe],
@@ -20,7 +23,7 @@ const FIELD: Modulus = Modulus {
 };
 
 /// The group order.
-const ORDER: Modulus = Modulus {
+const ORDER: Modulus<4> = Modulus {
     m: [0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000],
     r2: [0x83244c95be79eea2, 0x4699799c49bd6fa6, 0x2845b2392b6bec59, 0x66e12d94f3d95620],
     one: [0x0c46353d039cdaaf, 0x4319055258e8617b, 0x0000000000000000, 0x00000000ffffffff],
@@ -105,7 +108,7 @@ fn integer(bytes: &[u8]) -> Option<Limbs> {
     if below(&value, &ORDER) { Some(value) } else { None }
 }
 
-fn below(value: &Limbs, modulus: &Modulus) -> bool {
+fn below(value: &Limbs, modulus: &Modulus<4>) -> bool {
     subtract(value, &modulus.m).1 == 1
 }
 
@@ -209,7 +212,7 @@ fn combine(u: &Limbs, p: &Point, v: &Limbs, q: &Point) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modular::to_bytes;
+    use crate::modular::write_bytes;
     use crate::test_util::from_hex;
     use crate::vectors::P256_WYCHEPROOF;
 
@@ -221,8 +224,8 @@ mod tests {
 
     fn joined(x: &Limbs, y: &Limbs) -> [u8; 64] {
         let mut out = [0u8; 64];
-        out[..32].copy_from_slice(&to_bytes(x));
-        out[32..].copy_from_slice(&to_bytes(y));
+        write_bytes(x, &mut out[..32]);
+        write_bytes(y, &mut out[32..]);
         out
     }
 
@@ -286,8 +289,8 @@ mod tests {
         // The order itself is out of range, and one less is not.
         let (last, _) = subtract(&ORDER.m, &[1, 0, 0, 0]);
         for (value, fits) in [(ORDER.m, false), (last, true)] {
-            let mut der = vec![0u8];
-            der.extend_from_slice(&to_bytes(&value));
+            let mut der = [0u8; 33];
+            write_bytes(&value, &mut der);
             assert_eq!(integer(&der).is_some(), fits);
         }
         // 34 bytes never fit.

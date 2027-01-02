@@ -1,0 +1,82 @@
+-- SPDX-License-Identifier: MIT
+
+-- What is true of numbers that are made of limbs of 64 bits. Nothing here is about the program.
+mod Words where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next, written_next
+from Rattle.crypto.specs use first, value
+from native.List use drop, get_elem?, length, length-take_of_le, replicate, set, take, take_of_length-le
+from native.Nat use add-mul-mod_self_right, mod-eq_of_lt, mod-lt, mod-mul-mod, pow-add
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- One more item that is the right one.
+pub one_more : (out from : List ℕ) (at : ℕ) {x : ℕ} → at < length out → get_elem? from at ≡ some x
+    → take at out ≡ take at from → take (at + 1) (set out at x) ≡ take (at + 1) from
+one_more out from at {x} inside is so_far = written_next out at x inside ∙ ap (λ l. l ++ [ x ]) so_far ∙ sym (take_next from at is)
+
+-- All the items are right once the index is past them.
+pub ended : (out from : List ℕ) (at : ℕ) → length out ≤ at → length from ≤ at → take at out ≡ take at from → out ≡ from
+ended out from at e f so_far = sym (take_of_length-le out e) ∙ so_far ∙ take_of_length-le from f
+
+-- One more limb is worth 2 ^ 64 times as much.
+pub next_power : (i : ℕ) → 2 ^ (64 * suc i) ≡ 2 ^ (64 * i) * 2 ^ 64
+next_power i =
+    let more : 64 * suc i ≡ 64 * i + 64 = omega in
+    ap (λ n. 2 ^ n) more ∙ pow-add 2 (64 * i) 64
+
+pub next_power_at : (i : ℕ) → 2 ^ (64 * (i + 1)) ≡ 2 ^ (64 * i) * 2 ^ 64
+next_power_at i =
+    let more : 64 * (i + 1) ≡ 64 * i + 64 = omega in
+    ap (λ n. 2 ^ n) more ∙ pow-add 2 (64 * i) 64
+
+pub value_end : (front : List ℕ) (x : ℕ) → value (front ++ [ x ]) ≡ value front + x * 2 ^ (64 * length front)
+value_end [] x = omega
+value_end (limb ∷ rest) x =
+    let later = value_end rest x in
+    let power = next_power (length rest) in
+    rw (later, power) omega
+
+-- The first `i + 1` limbs, from the first `i` and the one after them.
+pub value_next : (limbs : List ℕ) (i : ℕ) {x : ℕ} → i < length limbs → get_elem? limbs i ≡ some x
+    → value (take (i + 1) limbs) ≡ value (take i limbs) + x * 2 ^ (64 * i)
+value_next limbs i {x} inside is =
+    ap value (take_next limbs i is) ∙ value_end (take i limbs) x
+      ∙ ap (λ n. value (take i limbs) + x * 2 ^ (64 * n)) (length-take_of_le i limbs (omega inside))
+
+-- The same, where the next limb has just been written.
+pub value_written : (limbs : List ℕ) (i x : ℕ) → i < length limbs
+    → value (take (i + 1) (set limbs i x)) ≡ value (take i limbs) + x * 2 ^ (64 * i)
+value_written limbs i x inside =
+    ap value (written_next limbs i x inside) ∙ value_end (take i limbs) x
+      ∙ ap (λ n. value (take i limbs) + x * 2 ^ (64 * n)) (length-take_of_le i limbs (omega inside))
+
+pub value_zeros : (n : ℕ) → value (replicate n 0) ≡ 0
+unfolding replicate
+value_zeros zero = refl
+value_zeros (suc n) = omega (value_zeros n)
+
+-- Limbs are below 2 ^ 64, so a number is below what one more limb would be worth.
+pub value_small : (limbs : List ℕ) → ((i x : ℕ) → get_elem? limbs i ≡ some x → x < 2 ^ 64)
+    → value limbs < 2 ^ (64 * length limbs)
+value_small [] _ = omega
+value_small (limb ∷ rest) small =
+    let here = small 0 limb refl in
+    let later = value_small rest (λ i x is. small (suc i) x is) in
+    let power = next_power (length rest) in
+    rw power (omega (here, later))
+
+pub first_is : (limbs : List ℕ) → ((i x : ℕ) → get_elem? limbs i ≡ some x → x < 2 ^ 64)
+    → first limbs ≡ value limbs % 2 ^ 64
+first_is [] _ = refl
+first_is (limb ∷ rest) small = let here = small 0 limb refl in omega here
+
+-- All limbs but the first, with one above them.
+pub value_shifted : (limbs : List ℕ) (top : ℕ) → 0 < length limbs
+    → value (drop 1 limbs ++ [ top ]) * 2 ^ 64 + first limbs ≡ value limbs + top * 2 ^ (64 * length limbs)
+value_shifted [] top some_limbs = absurd omega
+value_shifted (limb ∷ rest) top _ =
+    let end = value_end rest top in
+    let power = next_power (length rest) in
+    rw (end, power) omega

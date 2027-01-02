@@ -1,0 +1,107 @@
+-- SPDX-License-Identifier: MIT
+
+-- The arithmetic of Montgomery's method, with plain numbers. Nothing here is about the program.
+-- `r` is what the limbs can hold, a power of 2 ^ 64, and `m` is the modulus.
+mod Montgomery where
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.crypto.crate.proofs.Words use next_power
+from native.Nat use add-mod_right, add-mul-mod_self_right, div-add-mod, mod-eq_of_lt, mod-mul-mod, mul-le-mul
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What is below twice the modulus needs one subtraction at most. `less` is `a - m`, with its borrow.
+pub reduced : (a less m extra borrow r result : ℕ)
+    → less + m ≡ a + borrow * r → borrow ≤ 1 → a < r → less < r → m < r → a + extra * r < 2 * m
+    → (bit_and (bit_and borrow (bit_xor extra 1)) 1 ≡ 1 → result ≡ a)
+    → (bit_and (bit_and borrow (bit_xor extra 1)) 1 ≡ 0 → result ≡ less)
+    → (result < m) × (result ≡ (a + extra * r) % m)
+reduced a less m zero zero r result e _ _ _ _ small _ off =
+    let is = off refl in
+    let fits : result < m = omega (is, e, small) in
+    (fits, sym (mod-eq_of_lt fits) ∙ sym (add-mod_right result m) ∙ ap (λ n. n % m) (omega (is, e)))
+reduced a less m zero (suc zero) r result e _ _ low _ small on _ =
+    let is = on refl in
+    let fits : result < m = omega (is, e, low) in
+    (fits, sym (mod-eq_of_lt fits) ∙ ap (λ n. n % m) (omega is))
+reduced a less m (suc zero) zero r result e _ _ _ big small _ _ = absurd (omega (e, big, small))
+reduced a less m (suc zero) (suc zero) r result e _ _ _ _ small _ off =
+    let is = off refl in
+    let fits : result < m = omega (is, e, small) in
+    (fits, sym (mod-eq_of_lt fits) ∙ sym (add-mod_right result m) ∙ ap (λ n. n % m) (omega (is, e)))
+reduced a less m (suc (suc extra)) _ r result _ _ _ _ big small _ _ = absurd (omega (big, small))
+reduced a less m _ (suc (suc borrow)) r result _ one _ _ _ _ _ _ = absurd (omega one)
+
+-- Adding the modulus back after a borrow.
+pub put_back : (a b m less borrow back high r : ℕ)
+    → less + b ≡ a + borrow * r → borrow ≤ 1 → back + high * r ≡ less + m * borrow
+    → less < r → back < r → m < r → a < m → b < m → back ≡ (a + m - b) % m
+put_back a b m less zero back zero r e _ f _ _ _ a_small b_small =
+    let fits : back < m = omega (e, f, a_small) in
+    sym (mod-eq_of_lt fits) ∙ sym (add-mod_right back m) ∙ ap (λ n. n % m) (omega (e, f, b_small))
+put_back a b m less zero back (suc high) r e _ f low _ _ _ _ = absurd (omega (f, low))
+put_back a b m less (suc zero) back zero r e _ f low fits _ _ b_small = absurd (omega (e, f, low, fits, b_small))
+put_back a b m less (suc zero) back (suc zero) r e _ f low fits _ a_small b_small =
+    let small : back < m = omega (e, f, low, b_small) in
+    sym (mod-eq_of_lt small) ∙ ap (λ n. n % m) (omega (e, f, b_small))
+put_back a b m less (suc zero) back (suc (suc high)) r e _ f low fits big a_small b_small =
+    absurd (omega (e, f, low, fits, big, a_small, b_small))
+put_back a b m less (suc (suc borrow)) back high r _ one _ _ _ _ _ _ = absurd (omega one)
+
+-- The multiple of the modulus that is added makes the lowest limb zero.
+pub lowest_is_zero : (n m inv sum times after high : ℕ)
+    → (m * inv + 1) % 2 ^ 64 ≡ 0
+    → times ≡ sum % 2 ^ 64 * inv % 2 ^ 64
+    → after + high * 2 ^ (64 * suc n) ≡ sum + m * times
+    → after % 2 ^ 64 ≡ 0
+lowest_is_zero n m inv sum times after high unit is e =
+    let low = sum % 2 ^ 64 in
+    let u = sum / 2 ^ 64 in
+    let v = low * inv / 2 ^ 64 in
+    let z = (m * inv + 1) / 2 ^ 64 in
+    let p = 2 ^ (64 * n) in
+    let sum_is : sum ≡ 2 ^ 64 * u + low = sym (div-add-mod sum (2 ^ 64)) in
+    let times_is : low * inv ≡ 2 ^ 64 * v + times = sym (div-add-mod (low * inv) (2 ^ 64)) ∙ ap (λ n. 2 ^ 64 * v + n) (sym is) in
+    let unit_is : m * inv + 1 ≡ 2 ^ 64 * z = sym (div-add-mod (m * inv + 1) (2 ^ 64)) ∙ ap (λ n. 2 ^ 64 * z + n) unit ∙ omega in
+    let e' : after + high * (p * 2 ^ 64) ≡ sum + m * times = rw (next_power n) at e in
+    let by_m : m * (low * inv) ≡ m * (2 ^ 64 * v + times) = ap (λ n. m * n) times_is in
+    let by_low : low * (m * inv + 1) ≡ low * (2 ^ 64 * z) = ap (λ n. low * n) unit_is in
+    let whole : after + 2 ^ 64 * (high * p + m * v) ≡ 2 ^ 64 * (u + low * z) = omega only (sum_is, e', by_m, by_low) in
+    multiple after (high * p + m * v) (u + low * z) whole
+  where
+    multiple : (x a b : ℕ) → x + 2 ^ 64 * a ≡ 2 ^ 64 * b → x % 2 ^ 64 ≡ 0
+    multiple x a b f = omega f
+
+-- One step: add a product with one limb, then a multiple of the modulus, and leave out the lowest limb.
+pub stepped : (sum top a b m r sum1 high1 top1 over times sum2 high2 top2 more down low : ℕ)
+    → sum1 + high1 * r ≡ sum + a * b
+    → top1 + over * 2 ^ 64 ≡ top + high1
+    → sum2 + high2 * r ≡ sum1 + m * times
+    → top2 + more * 2 ^ 64 ≡ top1 + high2
+    → down * 2 ^ 64 + low ≡ sum2 + top2 * r
+    → low ≡ 0
+    → a < m → b < 2 ^ 64 → times < 2 ^ 64 → sum + top * r < 2 * m
+    → (down + (over + more) * r < 2 * m)
+      × ((down + (over + more) * r) * 2 ^ 64 ≡ sum + top * r + a * b + times * m)
+stepped sum top a b m r sum1 high1 top1 over times sum2 high2 top2 more down low e1 e2 e3 e4 e5 zero_low a_small b_small times_small small =
+    let f2 = ap (λ n. n * r) e2 in
+    let f4 = ap (λ n. n * r) e4 in
+    let whole : (down + (over + more) * r) * 2 ^ 64 ≡ sum + top * r + a * b + times * m =
+      omega only (e1, f2, e3, f4, e5, zero_low) in
+    let first_part : a * b ≤ m * (2 ^ 64 - 1) = mul-le-mul (omega only a_small) (omega only b_small) in
+    let second_part : times * m ≤ (2 ^ 64 - 1) * m = mul-le-mul (omega only times_small) (omega) in
+    (bound (down + (over + more) * r) (sum + top * r) (a * b) (times * m) m whole small first_part second_part, whole)
+  where
+    bound : (d s x y m : ℕ) → d * 2 ^ 64 ≡ s + x + y → s < 2 * m → x ≤ m * (2 ^ 64 - 1) → y ≤ (2 ^ 64 - 1) * m → d < 2 * m
+    bound d s x y m e s_small x_small y_small = omega only (e, s_small, x_small, y_small)
+
+-- The next step's product is the one so far, and one more limb of `b`. `p` is what that limb is worth.
+pub next_product : (t t' a b limb m p so_far times : ℕ)
+    → t * p ≡ a * b + so_far * m
+    → t' * 2 ^ 64 ≡ t + a * limb + times * m
+    → t' * (p * 2 ^ 64) ≡ a * (b + limb * p) + (so_far + times * p) * m
+next_product t t' a b limb m p so_far times e f = let g = ap (λ n. n * p) f in omega only (e, g)
+
+-- The remainder of the sum has the product's remainder, when it is multiplied by `r`.
+pub product_is : (t a b m r times result : ℕ)
+    → t * r ≡ a * b + times * m → result ≡ t % m → result * r % m ≡ a * b % m
+product_is t a b m r times result e is =
+    ap (λ n. n * r % m) is ∙ mod-mul-mod t r m ∙ ap (λ n. n % m) e ∙ add-mul-mod_self_right (a * b) times m

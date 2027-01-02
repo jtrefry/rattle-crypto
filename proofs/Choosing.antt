@@ -4,15 +4,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod Choosing {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
 use Rattle.crypto.crate.needs {𝓁} as needs
-from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next, written_next
+from Rattle.crypto.crate.proofs.Words use ended, one_more
 from RattleLanguage.Target use address_space
 from native.Bits use bit_and-two-pow-sub-one, bit_and-zero, bit_or-zero, zero-bit_or
-from native.List use get_elem?, length, length-set, set, take, take_of_length-le
+from native.List use length, length-set
 from native.Nat use mod-eq_of_lt
 from std.Bool use Bool, cond, false, true
-from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use some
-from std.Path use ap, sym, ◌∙◌, ◌≡◌
+from std.Path use ◌∙◌, ◌≡◌
 
 -- A mask of ones keeps a word, and a mask of zeros clears it.
 all_ones : (w a : ℕ) → a < 2 ^ w → bit_and a (2 ^ w - 1) ≡ a
@@ -36,11 +34,6 @@ byte_first a b small = rw (all_ones 8 a small, bit_and-zero b) (bit_or-zero a)
 byte_second : (a b : ℕ) → b < 2 ^ 8 → bit_or (bit_and a 0) (bit_and b 255) ≡ b
 byte_second a b small = rw (all_ones 8 b small, bit_and-zero a) (zero-bit_or b)
 
--- One more item that is the right one.
-one_more : (out from : List ℕ) (at : ℕ) {x : ℕ} → at < length out → get_elem? from at ≡ some x
-    → take at out ≡ take at from → take (at + 1) (set out at x) ≡ take (at + 1) from
-one_more out from at {x} inside is so_far = written_next out at x inside ∙ ap (λ l. l ++ [ x ]) so_far ∙ sym (take_next from at is)
-
 -- What the loop writes, for each flag. `mask` is 255 or 0.
 written : (flag : Bool) (mask x y : ℕ) → x < 2 ^ 8 → y < 2 ^ 8
     → mask ≡ (0 + 2 ^ 8 - cond flag 1 0) % 2 ^ 8
@@ -48,9 +41,6 @@ written : (flag : Bool) (mask x y : ℕ) → x < 2 ^ 8 → y < 2 ^ 8
       × (flag ≡ false → bit_or (bit_and x mask) (bit_and y (255 - mask)) ≡ y)
 written true mask x y small_x small_y is = (λ _. rw is (byte_first x y small_x), λ e. absurd (cc only e))
 written false mask x y small_x small_y is = (λ e. absurd (cc only e), λ _. rw is (byte_second x y small_y))
-
-ended : (out from : List ℕ) (at : ℕ) → length out ≤ at → length from ≤ at → take at out ≡ take at from → out ≡ from
-ended out from at e f so_far = sym (take_of_length-le out e) ∙ so_far ∙ take_of_length-le from f
 
 pub ct-ct_choose-loop-index-preserved : needs.ct-ct_choose-loop-index-preserved-goal
 ct-ct_choose-loop-index-preserved generics k =

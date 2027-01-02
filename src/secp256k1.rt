@@ -10,14 +10,14 @@
 //! RFC 6979, so signing needs no random source.
 
 use crate::hmac::hmac_sha256;
-use crate::modular::{
-    bit,
-    from_bytes, is_equal, is_zero, mask, select, subtract, to_bytes, Limbs, Modulus, ZERO,
-};
+use crate::modular::{bit, choose, from_bytes, is_equal, is_zero, subtract, write_bytes, Modulus};
 use crate::wipe::{wipe_bytes, wipe_lanes};
 
+type Limbs = crate::modular::Limbs<4>;
+const ZERO: Limbs = [0; 4];
+
 /// The field prime, `2^256 - 2^32 - 977`.
-const FIELD: Modulus = Modulus {
+const FIELD: Modulus<4> = Modulus {
     m: [0xfffffffefffffc2f, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff],
     r2: [0x000007a2000e90a1, 0x0000000000000001, 0, 0],
     one: [0x00000001000003d1, 0, 0, 0],
@@ -25,7 +25,7 @@ const FIELD: Modulus = Modulus {
 };
 
 /// The group order.
-const ORDER: Modulus = Modulus {
+const ORDER: Modulus<4> = Modulus {
     m: [0xbfd25e8cd0364141, 0xbaaedce6af48a03b, 0xfffffffffffffffe, 0xffffffffffffffff],
     r2: [0x896cf21467d7d140, 0x741496c20e7cf878, 0xe697f5e45bcd07c6, 0x9d671cd581c69bc5],
     one: [0x402da1732fc9bebf, 0x4551231950b75fc4, 0x0000000000000001, 0],
@@ -99,7 +99,7 @@ impl SigningKey {
             }
             let other = ORDER.neg(&s);
             let (_, low) = subtract(&other, &s);
-            let s = select(mask(low), &other, &s);
+            let s = choose(low, &other, &s);
             wipe_lanes(&mut secret);
             return Signature { bytes: join(&x, &s), odd: (y[0] ^ low) & 1 == 1 };
         }
@@ -137,8 +137,9 @@ fn scalar(bytes: &[u8; 32]) -> Option<Limbs> {
 
 fn join(first: &Limbs, second: &Limbs) -> [u8; 64] {
     let mut out = [0u8; 64];
-    out[..32].copy_from_slice(&to_bytes(first));
-    out[32..].copy_from_slice(&to_bytes(second));
+    let (start, end) = out.split_at_mut(32);
+    write_bytes(first, start);
+    write_bytes(second, end);
     out
 }
 
@@ -170,7 +171,7 @@ impl Point {
             return None;
         }
         let flip = (FIELD.leave(&root)[0] & 1) ^ u64::from(odd);
-        Some(Point { x, y: select(mask(flip), &FIELD.neg(&root), &root), z: FIELD.one })
+        Some(Point { x, y: choose(flip, &FIELD.neg(&root), &root), z: FIELD.one })
     }
 
     /// `self + other`, for any two points.
@@ -223,11 +224,11 @@ fn multiply(scalar: &Limbs, point: &Point) -> Point {
     for index in (0..256usize).rev() {
         out = out.add(&out);
         let more = out.add(point);
-        let chosen = mask(bit(scalar, index));
+        let chosen = bit(scalar, index);
         out = Point {
-            x: select(chosen, &more.x, &out.x),
-            y: select(chosen, &more.y, &out.y),
-            z: select(chosen, &more.z, &out.z),
+            x: choose(chosen, &more.x, &out.x),
+            y: choose(chosen, &more.y, &out.y),
+            z: choose(chosen, &more.z, &out.z),
         };
     }
     out
@@ -290,6 +291,12 @@ mod tests {
     fn array(text: &str) -> [u8; 32] {
         let mut out = [0u8; 32];
         out.copy_from_slice(&from_hex(text));
+        out
+    }
+
+    fn to_bytes(limbs: &Limbs) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        write_bytes(limbs, &mut out);
         out
     }
 

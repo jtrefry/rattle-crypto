@@ -2,8 +2,11 @@
 
 pub mod Choosing
 pub mod Comparing
+pub mod Modular
+pub mod Montgomery
 pub mod Poly1305
 pub mod Wiping
+pub mod Words
 
 -- What the compiler may use to prove that nothing here panics.
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists

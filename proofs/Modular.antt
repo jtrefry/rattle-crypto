@@ -1,0 +1,250 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Modular {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.crypto.crate.needs {𝓁} as needs
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front
+from Rattle.crypto.crate.proofs.Montgomery use lowest_is_zero, next_product, product_is, put_back, reduced, stepped
+from Rattle.crypto.crate.proofs.Words use
+  ended, first_is, next_power_at, one_more, value_next, value_shifted, value_small, value_written, value_zeros
+from Rattle.crypto.specs use first, value
+from RattleLanguage.Target use address_space
+from native.List use drop, get_elem?, length, length-append, length-drop, length-set, set, take, take_of_length-le
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- An index does not wrap when one is added to it.
+counted : (at n space : ℕ) → at < n → n < space → (at + 1) % space ≡ at + 1
+counted at n space inside fits = mod-eq_of_lt (omega (inside, fits))
+
+pub modular-choose-loop-index-preserved : needs.modular-choose-loop-index-preserved-goal
+modular-choose-loop-index-preserved generics k =
+    let out = k.loop-index.out in
+    let at = k.loop-index.index in
+    let (len, on, off) = k.loop-index.invariant in
+    let inside : at < length out = omega only (len, k.loop-index-test.is) in
+    let next = counted at generics.N (address_space k.target) k.loop-index-test.is k.ranges.generics-N in
+    (length-set out at _ ∙ len,
+      λ e. rw (next, k.pick-out.ensures.yes e) (one_more out k.args.a.now at inside k.element-a.is (on e)),
+      λ e. rw (next, k.pick-out.ensures.no e) (one_more out k.args.b.now at inside k.element-b.is (off e)))
+
+pub modular-choose-returns-clause-yes : needs.modular-choose-returns-clause-yes-goal
+modular-choose-returns-clause-yes generics k e =
+    let (len, on, _) = k.loop-index.invariant in
+    ended k.loop-index.out k.args.a.now k.loop-index.index
+      (omega only (len, k.loop-index-test.is)) (omega only (k.ranges.a-length, k.loop-index-test.is)) (on e)
+
+pub modular-choose-returns-clause-no : needs.modular-choose-returns-clause-no-goal
+modular-choose-returns-clause-no generics k e =
+    let (len, _, off) = k.loop-index.invariant in
+    ended k.loop-index.out k.args.b.now k.loop-index.index
+      (omega only (len, k.loop-index-test.is)) (omega only (k.ranges.b-length, k.loop-index-test.is)) (off e)
+
+-- One more limb of a difference. `p` is what the limb is worth.
+subtract_limb : (o a b limb x y p : ℕ) (borrow next : Bool)
+    → o + b ≡ a + cond borrow 1 0 * p
+    → limb + y + cond borrow 1 0 ≡ x + cond next (2 ^ 64) 0
+    → (o + limb * p) + (b + y * p) ≡ (a + x * p) + cond next 1 0 * (p * 2 ^ 64)
+subtract_limb o a b limb x y p false false so_far here = let scaled = ap (λ n. n * p) here in omega (so_far, scaled)
+subtract_limb o a b limb x y p false true so_far here = let scaled = ap (λ n. n * p) here in omega (so_far, scaled)
+subtract_limb o a b limb x y p true false so_far here = let scaled = ap (λ n. n * p) here in omega (so_far, scaled)
+subtract_limb o a b limb x y p true true so_far here = let scaled = ap (λ n. n * p) here in omega (so_far, scaled)
+
+pub modular-subtract-loop-index-preserved : needs.modular-subtract-loop-index-preserved-goal
+modular-subtract-loop-index-preserved generics k =
+    let out = k.loop-index.out in
+    let at = k.loop-index.index in
+    let (len, so_far) = k.loop-index.invariant in
+    let inside : at < length out = omega only (len, k.loop-index-test.is) in
+    let next = counted at generics.N (address_space k.target) k.loop-index-test.is k.ranges.generics-N in
+    (length-set out at _ ∙ len,
+      rw (next, value_written out at k.borrowing_sub-limb.result.0 inside,
+        value_next k.args.a.now at (at_bound k.args.a.now at k.element-a.is) k.element-a.is,
+        value_next k.args.b.now at (at_bound k.args.b.now at k.element-b.is) k.element-b.is, next_power_at at)
+        (subtract_limb _ _ _ _ _ _ (2 ^ (64 * at)) k.loop-index.borrow k.borrowing_sub-limb.result.1
+          so_far k.borrowing_sub-limb.ensures.value))
+
+pub modular-subtract-returns-clause-difference : needs.modular-subtract-returns-clause-difference-goal
+modular-subtract-returns-clause-difference generics k =
+    let at = k.loop-index.index in
+    let (len, so_far) = k.loop-index.invariant in
+    let same : at ≡ generics.N = omega only (k.loop-index.is-between, k.loop-index-test.is) in
+    rw (take_of_length-le k.loop-index.out {i = at} (omega only (len, same)),
+      take_of_length-le k.args.a.now {i = at} (omega only (k.ranges.a-length, same)),
+      take_of_length-le k.args.b.now {i = at} (omega only (k.ranges.b-length, same)), same) at so_far
+
+-- One more limb of a sum.
+add_limb : (o a b s carry limb next x y p : ℕ)
+    → o + carry * p ≡ a + b * s
+    → limb + next * 2 ^ 64 ≡ y * s + carry + x
+    → (o + limb * p) + next * (p * 2 ^ 64) ≡ (a + x * p) + (b + y * p) * s
+add_limb o a b s carry limb next x y p so_far here = let scaled = ap (λ n. n * p) here in omega (so_far, scaled)
+
+pub modular-add_scaled-loop-index-preserved : needs.modular-add_scaled-loop-index-preserved-goal
+modular-add_scaled-loop-index-preserved generics k =
+    let out = k.loop-index.out in
+    let at = k.loop-index.index in
+    let (len, so_far) = k.loop-index.invariant in
+    let inside : at < length out = omega only (len, k.loop-index-test.is) in
+    let next = counted at generics.N (address_space k.target) k.loop-index-test.is k.ranges.generics-N in
+    (length-set out at _ ∙ len,
+      rw (next, value_written out at k.carrying_mul_add-limb.result.0 inside,
+        value_next k.args.a.now at (at_bound k.args.a.now at k.element-a.is) k.element-a.is,
+        value_next k.args.b.now at (at_bound k.args.b.now at k.element-b.is) k.element-b.is, next_power_at at)
+        (add_limb _ _ _ k.args.c k.loop-index.carry _ k.carrying_mul_add-limb.result.1 _ _ (2 ^ (64 * at))
+          so_far k.carrying_mul_add-limb.ensures.value))
+
+pub modular-add_scaled-returns : needs.modular-add_scaled-returns-goal
+modular-add_scaled-returns generics k =
+    let at = k.loop-index.index in
+    let (len, so_far) = k.loop-index.invariant in
+    let same : at ≡ generics.N = omega only (k.loop-index.is-between, k.loop-index-test.is) in
+    rw (take_of_length-le k.loop-index.out {i = at} (omega only (len, same)),
+      take_of_length-le k.args.a.now {i = at} (omega only (k.ranges.a-length, same)),
+      take_of_length-le k.args.b.now {i = at} (omega only (k.ranges.b-length, same)), same) at so_far
+
+-- What belongs at `i`: the limb above it, or the one on top.
+above : (a : List ℕ) (top i : ℕ) {x : ℕ} → get_elem? a (i + 1) ≡ some x → get_elem? (drop 1 a ++ [ top ]) i ≡ some x
+above [] top i is = absurd (cc only is)
+above (limb ∷ rest) top i {x} is =
+    let here : get_elem? rest i ≡ some x = grind only is in
+    at_front rest [ top ] i (at_bound rest i here) ∙ here
+
+on_top : (a : List ℕ) (top i : ℕ) → length a ≡ i + 1 → get_elem? (drop 1 a ++ [ top ]) i ≡ some top
+on_top [] top i len = absurd (omega len)
+on_top (limb ∷ rest) top i len =
+    let same : length rest ≡ i = omega len in
+    ap (λ n. get_elem? (rest ++ [ top ]) n) (sym same) ∙ at_end rest top
+
+pub modular-shift_down-loop-index-preserved : needs.modular-shift_down-loop-index-preserved-goal
+modular-shift_down-loop-index-preserved generics k =
+    let out = k.loop-index.out in
+    let at = k.loop-index.index in
+    let (len, so_far) = k.loop-index.invariant in
+    let inside : at < length out = omega only (len, k.loop-index-test.is) in
+    let next = counted at generics.N (address_space k.target) k.loop-index-test.is k.ranges.generics-N in
+    let is : get_elem? (drop 1 k.args.a.now ++ [ k.args.top ]) at ≡ some k.if-above.value =
+      elim k.if-above.branch [
+        | inl then ↦ rw then.value-is (above k.args.a.now k.args.top at (rw k.above.is at then.element-a.is))
+        | inr else ↦ rw else.value-is (on_top k.args.a.now k.args.top at
+            (omega only (k.ranges.a-length, k.above.is, k.loop-index-test.is, else.if-above.is))) ] in
+    (length-set out at _ ∙ len,
+      rw next (one_more out (drop 1 k.args.a.now ++ [ k.args.top ]) at inside is so_far))
+
+pub modular-shift_down-returns : needs.modular-shift_down-returns-goal
+modular-shift_down-returns generics k some_limbs =
+    let at = k.loop-index.index in
+    let a = k.args.a.now in
+    let (len, so_far) = k.loop-index.invariant in
+    let same : at ≡ generics.N = omega only (k.loop-index.is-between, k.loop-index-test.is) in
+    let positive : 0 < length a = grind only (some_limbs, k.ranges.a-length) in
+    let as_long : length (drop 1 a ++ [ k.args.top ]) ≤ at =
+      omega (length-append (drop 1 a) [ k.args.top ], length-drop 1 a, k.ranges.a-length, same, positive) in
+    let out_is = ended k.loop-index.out (drop 1 a ++ [ k.args.top ]) at (omega only (len, same)) as_long so_far in
+    rw (out_is, sym k.ranges.a-length) (value_shifted a k.args.top positive)
+
+-- What `N` limbs hold is below 2 ^ (64 * N).
+below : (limbs : List ℕ) (n : ℕ) → length limbs ≡ n → ((i x : ℕ) → get_elem? limbs i ≡ some x → x < 2 ^ 64)
+    → value limbs < 2 ^ (64 * n)
+below limbs n len small = rw (sym len) (value_small limbs small)
+
+reduce_is : {generics : _} (k : needs.modular-impl-Modulus-N-reduce-known-2 generics)
+    → value k.args.a.now + k.args.extra * 2 ^ (64 * generics.N) < 2 * value k.args.self.now.m
+    → (value k.choose.result < value k.args.self.now.m)
+      × (value k.choose.result
+        ≡ (value k.args.a.now + k.args.extra * 2 ^ (64 * generics.N)) % value k.args.self.now.m)
+reduce_is {generics} k small =
+    reduced (value k.args.a.now) (value k.subtract-less.result.0) (value k.args.self.now.m) k.args.extra
+      k.subtract-less.result.1 (2 ^ (64 * generics.N)) (value k.choose.result)
+      k.subtract-less.ensures.difference k.subtract-less.ensures.borrow
+      (below k.args.a.now generics.N k.ranges.a-length k.ranges.a-items)
+      (below k.subtract-less.result.0 generics.N k.subtract-less.range-field-0-length k.subtract-less.range-field-0-items)
+      (below k.args.self.now.m generics.N k.ranges.self-m-length k.ranges.self-m-items)
+      small (λ e. ap value (k.choose.ensures.yes e)) (λ e. ap value (k.choose.ensures.no e))
+
+pub modular-impl-Modulus-N-reduce-returns-clause-small : needs.modular-impl-Modulus-N-reduce-returns-clause-small-goal
+modular-impl-Modulus-N-reduce-returns-clause-small generics k small = (reduce_is k small).0
+
+pub modular-impl-Modulus-N-reduce-returns-clause-same : needs.modular-impl-Modulus-N-reduce-returns-clause-same-goal
+modular-impl-Modulus-N-reduce-returns-clause-same generics k small = (reduce_is k small).1
+
+pub modular-impl-Modulus-N-sub-returns : needs.modular-impl-Modulus-N-sub-returns-goal
+modular-impl-Modulus-N-sub-returns generics k a_small b_small =
+    put_back (value k.args.a.now) (value k.args.b.now) (value k.args.self.now.m) (value k.subtract-less.result.0)
+      k.subtract-less.result.1 (value k.add_scaled-back.result.0) k.add_scaled-back.result.1 (2 ^ (64 * generics.N))
+      k.subtract-less.ensures.difference k.subtract-less.ensures.borrow k.add_scaled-back.ensures.value
+      (below k.subtract-less.result.0 generics.N k.subtract-less.range-field-0-length k.subtract-less.range-field-0-items)
+      (below k.add_scaled-back.result.0 generics.N k.add_scaled-back.range-field-0-length k.add_scaled-back.range-field-0-items)
+      (below k.args.self.now.m generics.N k.ranges.self-m-length k.ranges.self-m-items)
+      a_small b_small
+
+carry_is : (carry : Bool) (sum a b : ℕ) → sum + cond carry (2 ^ 64) 0 ≡ a + b + 0 → sum + cond carry 1 0 * 2 ^ 64 ≡ a + b
+carry_is false sum a b e = omega e
+carry_is true sum a b e = omega e
+
+zero_limb : (n m inv sum times after high : ℕ) → n ≢ 0
+    → (m * inv + 1) % 2 ^ 64 ≡ 0
+    → times ≡ sum % 2 ^ 64 * inv % 2 ^ 64
+    → after + high * 2 ^ (64 * n) ≡ sum + m * times
+    → after % 2 ^ 64 ≡ 0
+zero_limb zero m inv sum times after high some_limbs = absurd (some_limbs refl)
+zero_limb (suc n) m inv sum times after high _ = lowest_is_zero n m inv sum times after high
+
+pub modular-impl-Modulus-N-step-returns : needs.modular-impl-Modulus-N-step-returns-goal
+modular-impl-Modulus-N-step-returns generics k some_limbs a_small small =
+    let after = k.add_scaled-sum-2.result.0 in
+    let times = k.wrapping_mul-times.result in
+    let low : first after ≡ 0 =
+      first_is after k.add_scaled-sum-2.range-field-0-items
+        ∙ zero_limb generics.N (value k.args.self.now.m) k.args.self.now.inv (value k.add_scaled-sum.result.0) times
+            (value after) k.add_scaled-sum-2.result.1 some_limbs k.ranges.self-invariant.inverse
+            (k.wrapping_mul-times.ensures.value
+              ∙ ap (λ n. n * k.args.self.now.inv % 2 ^ 64)
+                  (k.first.ensures.value ∙ first_is k.add_scaled-sum.result.0 k.add_scaled-sum.range-field-0-items))
+            k.add_scaled-sum-2.ensures.value in
+    let (fits, whole) = stepped (value k.args.sum.now) k.args.top (value k.args.a.now) k.args.b (value k.args.self.now.m)
+      (2 ^ (64 * generics.N)) _ _ k.carrying_add-top.result.0 (cond k.carrying_add-top.result.1 1 0) times _ _
+      k.carrying_add-top-2.result.0 (cond k.carrying_add-top-2.result.1 1 0) (value k.shift_down.result) (first after)
+      k.add_scaled-sum.ensures.value (carry_is _ _ _ _ k.carrying_add-top.ensures.value) k.add_scaled-sum-2.ensures.value (carry_is _ _ _ _ k.carrying_add-top-2.ensures.value) (k.shift_down.ensures.value some_limbs)
+      low a_small k.ranges.b k.wrapping_mul-times.range small in
+    (fits, (times, whole))
+
+pub modular-impl-Modulus-N-mul-loop-index-init : needs.modular-impl-Modulus-N-mul-loop-index-init-goal
+modular-impl-Modulus-N-mul-loop-index-init generics k a_small =
+    rw (value_zeros generics.N) (omega a_small, (0, omega))
+
+pub modular-impl-Modulus-N-mul-loop-index-preserved : needs.modular-impl-Modulus-N-mul-loop-index-preserved-goal
+modular-impl-Modulus-N-mul-loop-index-preserved generics k a_small =
+    let at = k.loop-index.index in
+    let (small, (times, so_far)) = k.loop-index.invariant a_small in
+    let next = counted at generics.N (address_space k.target) k.loop-index-test.is k.ranges.generics-N in
+    let some_limbs : generics.N ≢ 0 = λ e. absurd (omega (e, k.loop-index-test.is)) in
+    let (fits, (more, whole)) = k.step-sum.ensures.value some_limbs a_small small in
+    (fits, (times + more * 2 ^ (64 * at),
+      rw (next, value_next k.args.b.now at (at_bound k.args.b.now at k.element-b.is) k.element-b.is, next_power_at at)
+        (next_product _ _ (value k.args.a.now) _ k.element-b.value (value k.args.self.now.m) (2 ^ (64 * at)) times more so_far whole)))
+
+mul_is : {generics : _} (k : needs.modular-impl-Modulus-N-mul-known-7 generics)
+    → value k.args.a.now < value k.args.self.now.m
+    → (value k.reduce.result < value k.args.self.now.m)
+      × (value k.reduce.result * 2 ^ (64 * generics.N) % value k.args.self.now.m
+        ≡ value k.args.a.now * value k.args.b.now % value k.args.self.now.m)
+mul_is {generics} k a_small =
+    let at = k.loop-index.index in
+    let (small, (times, so_far)) = k.loop-index.invariant a_small in
+    let same : at ≡ generics.N = omega only (k.loop-index.is-between, k.loop-index-test.is) in
+    let whole = rw (take_of_length-le k.args.b.now {i = at} (omega only (k.ranges.b-length, same)), same) at so_far in
+    (k.reduce.ensures.small small,
+      product_is _ (value k.args.a.now) (value k.args.b.now) (value k.args.self.now.m) (2 ^ (64 * generics.N)) times
+        (value k.reduce.result) whole (k.reduce.ensures.same small))
+
+pub modular-impl-Modulus-N-mul-returns-clause-small : needs.modular-impl-Modulus-N-mul-returns-clause-small-goal
+modular-impl-Modulus-N-mul-returns-clause-small generics k a_small = (mul_is k a_small).0
+
+pub modular-impl-Modulus-N-mul-returns-clause-product : needs.modular-impl-Modulus-N-mul-returns-clause-product-goal
+modular-impl-Modulus-N-mul-returns-clause-product generics k a_small = (mul_is k a_small).1
