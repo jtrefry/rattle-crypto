@@ -1,9 +1,17 @@
 -- SPDX-License-Identifier: MIT
 
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌
 from std.List use List, [], ◌∷◌
 
 -- The same number of bytes or words, each of them zero.
 abbrev pub zeroed : List ℕ → List ℕ
 zeroed [] = []
 zeroed (_ ∷ rest) = 0 ∷ zeroed rest
+
+-- Three words of 64 bits as one number, the lowest first.
+abbrev pub three_words : (low middle high : ℕ) → ℕ
+three_words low middle high = low + middle * 2 ^ 64 + high * 2 ^ 128
+
+-- 2 ^ 130 - 5.
+abbrev pub poly1305_prime : ℕ
+poly1305_prime = 1361129467683753853853498429727072845819

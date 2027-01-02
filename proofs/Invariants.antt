@@ -3,8 +3,9 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ◌≤◌
-from Rattle.crypto.crate.given use ct-ct_eq-given
+from Rattle.crypto.crate.given use ct-ct_choose-given, ct-ct_eq-given, poly1305-impl-Poly1305-update_padded-given
 from native.List use length, take
+from std.Bool use false, true
 from std.Logic use ◌↔◌
 from std.Path use ◌≡◌
 
@@ -14,4 +15,19 @@ ct-ct_eq = record {
   loop-index = λ now.
       now.index ≤ now.index-end × (now.index-end ≡ length now.left.now) × (length now.left.now ≡ length now.right.now)
       × ((now.diff ≡ 0) ↔ (take now.index now.left.now ≡ take now.index now.right.now));
+}
+
+-- `out` is as long as it was, and so far it has the bytes of the one that `flag` chooses.
+abbrev pub ct-ct_choose {𝓁} : (generics : _) → ct-ct_choose-given {𝓁, _} generics
+ct-ct_choose generics = record {
+  loop-index = λ now.
+      (length now.out ≡ generics.N)
+      × (now.flag ≡ true → take now.index now.out ≡ take now.index now.yes.now)
+      × (now.flag ≡ false → take now.index now.out ≡ take now.index now.no.now);
+}
+
+-- The number stays small enough to multiply.
+abbrev pub poly1305-impl-Poly1305-update_padded {𝓁} : poly1305-impl-Poly1305-update_padded-given {𝓁, _}
+poly1305-impl-Poly1305-update_padded = record {
+  loop-block = λ now. now.self.old.sum.high ≤ 4;
 }

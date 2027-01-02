@@ -10,92 +10,144 @@
 
 use std::hint::black_box;
 
-/// A number below 2^131: `low + high * 2^128`.
+use crate::ct::pick;
+
+/// The number `low + middle * 2^64 + high * 2^128`.
 #[derive(Clone, Copy)]
 struct Number {
-    low: u128,
+    low: u64,
+    middle: u64,
     high: u64,
 }
 
-/// What the standard clears in the multiplier. Afterwards both of its halves
-/// are below 2^60, and the upper one is a multiple of 4.
-const CLAMP: u128 = 0x0fff_fffc_0fff_fffc_0fff_fffc_0fff_ffff;
-
-fn add_block(sum: Number, block: u128, top: u64) -> Number {
-    let (low, over) = sum.low.overflowing_add(block);
-    Number { low, high: sum.high + top + over as u64 }
+/// The multiplier, `low + high * 2^64`, without the bits that the standard
+/// clears. Both halves are then below 2^60, and the upper one is a multiple of 4.
+#[derive(Clone, Copy)]
+struct Multiplier {
+    low: u64,
+    high: u64,
+    ghost small: { low < 2 ^ 60 × high < 2 ^ 60 },
+    ghost fours: { high % 4 ≡ 0 },
 }
 
-/// `a * r`, as a number that is the same modulo 2^130 - 5.
+#[total]
+fn clamp(low: u64, high: u64) -> Multiplier {
+    Multiplier { low: low & 0x0fff_fffc_0fff_ffff, high: high & 0x0fff_fffc_0fff_fffc }
+}
+
+/// Add a block of 16 bytes, and a one after it.
+#[total]
+fn add_block(sum: Number, low: u64, middle: u64) -> Number
+    requires { sum.high ≤ 4 }
+    ensures sum {
+        specs.three_words result.low result.middle result.high
+            ≡ specs.three_words sum.low sum.middle sum.high + low + middle * 2 ^ 64 + 2 ^ 128
+    }
+    ensures small { result.high ≤ 6 }
+{
+    let (low, carry) = sum.low.carrying_add(low, false);
+    let (middle, carry) = sum.middle.carrying_add(middle, carry);
+    Number { low, middle, high: sum.high + 1 + carry as u64 }
+}
+
+/// `a * r`, or a smaller number with the same remainder modulo 2^130 - 5.
 ///
-/// 2^130 is 5 there. So 2^128 times the upper half of `r` is 5/4 of that half,
-/// and it is a multiple of 4.
-fn multiply(a: Number, r: u128) -> Number {
-    let (a0, a1) = (a.low & 0xffff_ffff_ffff_ffff, a.low >> 64);
-    let (r0, r1) = (r & 0xffff_ffff_ffff_ffff, r >> 64);
-    let folded = r1 + (r1 >> 2);
-    let high = u128::from(a.high);
-    let first = a0 * r0 + a1 * folded;
-    let second = a0 * r1 + a1 * r0 + high * folded + (first >> 64);
-    let third = high * r0 + (second >> 64);
-    // `third` counts 2^128s. Four of them are 5.
-    let low = (first & 0xffff_ffff_ffff_ffff) | (second << 64);
-    let (low, over) = low.overflowing_add((third >> 2) * 5);
-    Number { low, high: (third & 3) as u64 + over as u64 }
+/// 2^130 has the remainder 5. So 2^128 times the upper half of `r`, which is a
+/// multiple of 4, is as good as 5/4 of that half.
+#[total]
+fn multiply(a: Number, r: Multiplier) -> Number
+    requires { a.high ≤ 6 }
+    ensures product {
+        specs.three_words result.low result.middle result.high % specs.poly1305_prime
+            ≡ specs.three_words a.low a.middle a.high * (r.low + r.high * 2 ^ 64) % specs.poly1305_prime
+    }
+    ensures small { result.high ≤ 4 }
+{
+    let folded = r.high + (r.high >> 2);
+    let (x0, c0) = a.low.carrying_mul(r.low, 0);
+    let (x0, d0) = a.middle.carrying_mul(folded, x0);
+    let (x1, c1) = a.low.carrying_mul(r.high, c0 + d0);
+    let (x1, d1) = a.middle.carrying_mul(r.low, x1);
+    let (x1, e1) = a.high.carrying_mul(folded, x1);
+    let top = a.high * r.low + c1 + d1 + e1;
+    // `top` counts 2^128s. Four of them are as good as 5.
+    let (low, carry) = x0.carrying_add((top >> 2) * 5, false);
+    let (middle, carry) = x1.carrying_add(0, carry);
+    Number { low, middle, high: (top & 3) + carry as u64 }
 }
 
-/// The number modulo 2^130 - 5, then `pad` more, modulo 2^128.
-fn finish(sum: Number, pad: u128) -> u128 {
-    // If 5 more reaches 2^130, then the number is not below the modulus, and its
+/// The remainder modulo 2^130 - 5, plus `pad`, modulo 2^128.
+#[total]
+fn finish(sum: Number, pad: (u64, u64)) -> (u64, u64)
+    requires { sum.high ≤ 4 }
+    ensures {
+        result.0 + result.1 * 2 ^ 64
+            ≡ (specs.three_words sum.low sum.middle sum.high % specs.poly1305_prime + pad.0 + pad.1 * 2 ^ 64) % 2 ^ 128
+    }
+{
+    // If 5 more reaches 2^130, then the number is not below the modulus, and the
     // remainder is what is left of that without the 2^130.
-    let (less, over) = sum.low.overflowing_add(5);
-    let reaches = (sum.high + over as u64) >> 2;
-    let mask = black_box(0u128.wrapping_sub(u128::from(reaches)));
-    ((sum.low & !mask) | (less & mask)).wrapping_add(pad)
+    let (low, carry) = sum.low.carrying_add(5, false);
+    let (middle, carry) = sum.middle.carrying_add(0, carry);
+    let reaches = (sum.high + carry as u64) >> 2;
+    let low = pick(reaches, low, sum.low);
+    let middle = pick(reaches, middle, sum.middle);
+    let (low, carry) = low.carrying_add(pad.0, false);
+    let (middle, _) = middle.carrying_add(pad.1, carry);
+    (low, middle)
 }
 
 /// A tag in the making. Dropping it wipes it.
 pub(crate) struct Poly1305 {
     sum: Number,
-    r: u128,
-    pad: u128,
+    r: Multiplier,
+    pad: (u64, u64),
+    ghost small: { sum.high ≤ 4 },
 }
 
 impl Drop for Poly1305 {
     fn drop(&mut self) {
-        self.sum = Number { low: 0, high: 0 };
-        self.r = 0;
-        self.pad = 0;
+        self.sum = Number { low: 0, middle: 0, high: 0 };
+        self.r = Multiplier { low: 0, high: 0 };
+        self.pad = (0, 0);
         black_box(self);
     }
 }
 
-/// Up to 16 bytes, little-endian.
-fn number(bytes: &[u8]) -> u128 {
-    let mut block = [0u8; 16];
-    for (slot, byte) in block.iter_mut().zip(bytes) {
+/// Up to 16 bytes, little-endian, with zeros after them.
+fn words(bytes: &[u8]) -> (u64, u64) {
+    let mut low = [0u8; 8];
+    let mut high = [0u8; 8];
+    for (slot, byte) in low.iter_mut().chain(&mut high).zip(bytes) {
         *slot = *byte;
     }
-    u128::from_le_bytes(block)
+    (u64::from_le_bytes(low), u64::from_le_bytes(high))
 }
 
 impl Poly1305 {
     /// `key` is for one message only.
     pub fn new(key: &[u8; 32]) -> Poly1305 {
         let (r, pad) = key.split_at(16);
-        Poly1305 { sum: Number { low: 0, high: 0 }, r: number(r) & CLAMP, pad: number(pad) }
+        let (low, high) = words(r);
+        Poly1305 { sum: Number { low: 0, middle: 0, high: 0 }, r: clamp(low, high), pad: words(pad) }
     }
 
     /// Add data, with zeros after it until its length is a multiple of 16. That
     /// is how RFC 8439 pads what it encrypts.
     pub fn update_padded(&mut self, data: &[u8]) {
         for block in data.chunks(16) {
-            self.sum = multiply(add_block(self.sum, number(block), 1), self.r);
+            let (low, middle) = words(block);
+            self.sum = multiply(add_block(self.sum, low, middle), self.r);
         }
     }
 
     pub fn finalize(self) -> [u8; 16] {
-        finish(self.sum, self.pad).to_le_bytes()
+        let (low, high) = finish(self.sum, self.pad);
+        let mut tag = [0u8; 16];
+        let (start, end) = tag.split_at_mut(8);
+        start.copy_from_slice(&low.to_le_bytes());
+        end.copy_from_slice(&high.to_le_bytes());
+        tag
     }
 }
 

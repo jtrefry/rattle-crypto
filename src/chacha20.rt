@@ -31,11 +31,15 @@ fn words<const N: usize>(bytes: &[u8]) -> [u32; N] {
     out
 }
 
-fn rotate(a: Lanes, left: u32) -> Lanes {
+fn rotate(a: Lanes, left: u32) -> Lanes
+    requires { 0 < left × left < 32 }
+{
     (a << Lanes::splat(left)) | (a >> Lanes::splat(32 - left))
 }
 
-fn quarter(state: &mut [Lanes; 16], a: usize, b: usize, c: usize, d: usize) {
+fn quarter(state: &mut [Lanes; 16], a: usize, b: usize, c: usize, d: usize)
+    requires { a < 16 × b < 16 × c < 16 × d < 16 }
+{
     state[a] += state[b];
     state[d] = rotate(state[d] ^ state[a], 16);
     state[c] += state[d];

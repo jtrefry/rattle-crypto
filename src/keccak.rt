@@ -120,7 +120,9 @@ impl<const RATE: usize> Sponge<RATE> {
         }
     }
 
-    fn of(pad: u8, data: &[&[u8]]) -> Sponge<RATE> {
+    fn of(pad: u8, data: &[&[u8]]) -> Sponge<RATE>
+        requires { 0 < RATE }
+    {
         let mut sponge = Sponge::new(pad);
         for piece in data {
             sponge.update(piece);
@@ -128,8 +130,10 @@ impl<const RATE: usize> Sponge<RATE> {
         sponge
     }
 
-    fn update(&mut self, data: &[u8]) {
-        let room = RATE.saturating_sub(self.buffered) % RATE;
+    fn update(&mut self, data: &[u8])
+        requires { 0 < RATE }
+    {
+        let room = if self.buffered == 0 { 0 } else { RATE.saturating_sub(self.buffered) };
         let (start, rest) = data.split_at(room.min(data.len()));
         self.fill(start);
         let blocks = rest.chunks_exact(RATE);

@@ -15,59 +15,54 @@
 
 use std::hint::black_box;
 
-/// Four blocks, spread out.
+/// Four blocks, spread out. Each number has 16 bits for each of the four rows,
+/// the lowest for the first. Those are 4 bits for each of the four columns, one
+/// of each block. So in a mask, a group of four digits is a row, and each of its
+/// digits is a column.
 type State = [u64; 8];
 
 /// Blocks encrypted at once, and their bytes.
 pub(crate) const AES_CHUNK: usize = 64;
 
-/// A mask for the four rows of a state, with one hexadecimal digit for each row.
-/// A bit of a digit is a column, which has one bit of each of the four blocks.
-const fn rows(first: u64, second: u64, third: u64, fourth: u64) -> u64 {
-    row(first) | (row(second) << 16) | (row(third) << 32) | (row(fourth) << 48)
-}
-
-const fn row(columns: u64) -> u64 {
-    (columns & 1) * 0xf | ((columns >> 1) & 1) * 0xf0 | ((columns >> 2) & 1) * 0xf00 | ((columns >> 3) & 1) * 0xf000
-}
-
-const fn all_rows(columns: u64) -> u64 {
-    rows(columns, columns, columns, columns)
-}
-
 /// Turn a state by a number of rows and columns.
-fn turn(x: u64, by_rows: u32, by_columns: u32) -> u64 {
+fn turn(x: u64, by_rows: u32, by_columns: u32) -> u64
+    requires { by_rows < 4 × by_columns < 4 }
+{
     x.rotate_right(by_rows * 16 + by_columns * 4)
 }
 
-fn swap_within(a: u64, shift: u32, mask: u64) -> u64 {
+fn swap_within(a: u64, shift: u32, mask: u64) -> u64
+    requires { shift < 64 }
+{
     let t = (a ^ (a >> shift)) & mask;
     a ^ t ^ (t << shift)
 }
 
-fn swap_between(t: &mut State, a: usize, b: usize, shift: u32, mask: u64) {
-    let moved = (t[a] ^ (t[b] >> shift)) & mask;
-    t[a] ^= moved;
-    t[b] ^= moved << shift;
+fn swap_between(a: &mut u64, b: &mut u64, shift: u32, mask: u64)
+    requires { shift < 64 }
+{
+    let moved = (*a ^ (*b >> shift)) & mask;
+    *a ^= moved;
+    *b ^= moved << shift;
 }
 
 fn shift_rows_1(state: &mut State) {
     for x in state.iter_mut() {
-        *x = swap_within(*x, 8, const { rows(0x0, 0x1, 0x3, 0x2) });
-        *x = swap_within(*x, 4, const { rows(0x0, 0x5, 0x0, 0x5) });
+        *x = swap_within(*x, 8, 0x00f0_00ff_000f_0000);
+        *x = swap_within(*x, 4, 0x0f0f_0000_0f0f_0000);
     }
 }
 
 fn shift_rows_2(state: &mut State) {
     for x in state.iter_mut() {
-        *x = swap_within(*x, 8, const { rows(0x0, 0x3, 0x0, 0x3) });
+        *x = swap_within(*x, 8, 0x00ff_0000_00ff_0000);
     }
 }
 
 fn shift_rows_3(state: &mut State) {
     for x in state.iter_mut() {
-        *x = swap_within(*x, 8, const { rows(0x0, 0x2, 0x3, 0x1) });
-        *x = swap_within(*x, 4, const { rows(0x0, 0x5, 0x0, 0x5) });
+        *x = swap_within(*x, 8, 0x000f_00ff_00f0_0000);
+        *x = swap_within(*x, 4, 0x0f0f_0000_0f0f_0000);
     }
 }
 
@@ -76,29 +71,39 @@ fn spread(t: &mut State) {
     const ONES: u64 = 0x5555_5555_5555_5555;
     const TWOS: u64 = 0x3333_3333_3333_3333;
     const FOURS: u64 = 0x0f0f_0f0f_0f0f_0f0f;
-    swap_between(t, 1, 0, 1, ONES);
-    swap_between(t, 3, 2, 1, ONES);
-    swap_between(t, 5, 4, 1, ONES);
-    swap_between(t, 7, 6, 1, ONES);
-    swap_between(t, 2, 0, 2, TWOS);
-    swap_between(t, 3, 1, 2, TWOS);
-    swap_between(t, 6, 4, 2, TWOS);
-    swap_between(t, 7, 5, 2, TWOS);
-    swap_between(t, 4, 0, 4, FOURS);
-    swap_between(t, 5, 1, 4, FOURS);
-    swap_between(t, 6, 2, 4, FOURS);
-    swap_between(t, 7, 3, 4, FOURS);
+    let [t0, t1, t2, t3, t4, t5, t6, t7] = t;
+    swap_between(t1, t0, 1, ONES);
+    swap_between(t3, t2, 1, ONES);
+    swap_between(t5, t4, 1, ONES);
+    swap_between(t7, t6, 1, ONES);
+    swap_between(t2, t0, 2, TWOS);
+    swap_between(t3, t1, 2, TWOS);
+    swap_between(t6, t4, 2, TWOS);
+    swap_between(t7, t5, 2, TWOS);
+    swap_between(t4, t0, 4, FOURS);
+    swap_between(t5, t1, 4, FOURS);
+    swap_between(t6, t2, 4, FOURS);
+    swap_between(t7, t3, 4, FOURS);
 }
 
 /// Which byte of the 64 each byte of the eight numbers is, before the bits are
 /// spread. Number `n` has bytes of block `n % 4`, from its byte 0 or 4.
-const fn place(number: usize, byte: usize) -> usize {
+fn place(number: usize, byte: usize) -> usize
+    requires { number < 8 × byte < 8 }
+    ensures { result < 64 }
+{
     (number % 4) * 16 + (number / 4) * 4 + (byte / 2) + (byte % 2) * 8
 }
 
 fn load(blocks: &[u8; AES_CHUNK]) -> State {
-    let mut state: State =
-        std::array::from_fn(|n| u64::from_le_bytes(std::array::from_fn(|byte| blocks[place(n % 8, byte % 8)])));
+    let mut state = [0; 8];
+    for n in 0..8 {
+        let mut bytes = [0u8; 8];
+        for byte in 0..8 {
+            bytes[byte] = blocks[place(n, byte)];
+        }
+        state[n] = u64::from_le_bytes(bytes);
+    }
     spread(&mut state);
     state
 }
@@ -239,9 +244,8 @@ fn sub_bytes(state: &mut State) {
 }
 
 fn sub_bytes_nots(state: &mut State) {
-    for index in [0, 1, 5, 6] {
-        state[index] = !state[index];
-    }
+    let [a, b, c, d, e, f, g, h] = *state;
+    *state = [!a, !b, c, d, e, !f, !g, h];
 }
 
 /// MixColumns, for a state whose rows were not shifted in the last `round % 4`
@@ -250,13 +254,13 @@ fn sub_bytes_nots(state: &mut State) {
 fn mix_columns(state: &mut State, round: usize) {
     let first = |x: u64| match round % 4 {
         0 => turn(x, 1, 0),
-        1 => (turn(x, 1, 1) & const { all_rows(0x7) }) | (turn(x, 0, 1) & const { all_rows(0x8) }),
-        2 => (turn(x, 1, 2) & const { all_rows(0x3) }) | (turn(x, 0, 2) & const { all_rows(0xc) }),
-        _ => (turn(x, 1, 3) & const { all_rows(0x1) }) | (turn(x, 0, 3) & const { all_rows(0xe) }),
+        1 => (turn(x, 1, 1) & 0x0fff_0fff_0fff_0fff) | (turn(x, 0, 1) & 0xf000_f000_f000_f000),
+        2 => (turn(x, 1, 2) & 0x00ff_00ff_00ff_00ff) | (turn(x, 0, 2) & 0xff00_ff00_ff00_ff00),
+        _ => (turn(x, 1, 3) & 0x000f_000f_000f_000f) | (turn(x, 0, 3) & 0xfff0_fff0_fff0_fff0),
     };
     let second = |x: u64| match round % 2 {
         0 => turn(x, 2, 0),
-        _ => (turn(x, 2, 2) & const { all_rows(0x3) }) | (turn(x, 1, 2) & const { all_rows(0xc) }),
+        _ => (turn(x, 2, 2) & 0x00ff_00ff_00ff_00ff) | (turn(x, 1, 2) & 0xff00_ff00_ff00_ff00),
     };
     let a = *state;
     let b = a.map(first);
@@ -348,7 +352,9 @@ impl Aes {
 /// A step of the key schedule: the last column of `last`, through the S-box and
 /// turned by `by_rows`, is added to the first column of `before`, and each
 /// column after it gets the one before it.
-fn next_key(last: &State, before: &State, constant: Option<usize>, by_rows: u32) -> State {
+fn next_key(last: &State, before: &State, constant: Option<usize>, by_rows: u32) -> State
+    requires { by_rows < 4 }
+{
     let mut key = *last;
     sub_bytes(&mut key);
     sub_bytes_nots(&mut key);
@@ -357,15 +363,18 @@ fn next_key(last: &State, before: &State, constant: Option<usize>, by_rows: u32)
         let bits = [1u8, 2, 4, 8, 16, 32, 64, 128, 0x1b, 0x36][number % 10];
         for (place, x) in key.iter_mut().enumerate() {
             if (bits >> (place % 8)) & 1 == 1 {
-                *x ^= const { rows(0x0, 0x8, 0x0, 0x0) };
+                *x ^= 0x0000_0000_f000_0000;
             }
         }
     }
+    for x in key.iter_mut() {
+        *x = turn(*x, by_rows, 3) & 0x000f_000f_000f_000f;
+    }
     std::array::from_fn(|i| {
-        let x = before[i % 8] ^ (const { all_rows(0x1) } & turn(key[i % 8], by_rows, 3));
-        x ^ (const { all_rows(0xe) } & (x << 4))
-            ^ (const { all_rows(0xc) } & (x << 8))
-            ^ (const { all_rows(0x8) } & (x << 12))
+        let x = before[i % 8] ^ key[i % 8];
+        x ^ (0xfff0_fff0_fff0_fff0 & (x << 4))
+            ^ (0xff00_ff00_ff00_ff00 & (x << 8))
+            ^ (0xf000_f000_f000_f000 & (x << 12))
     })
 }
 
