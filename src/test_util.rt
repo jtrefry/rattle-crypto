@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! Hex helpers for tests.
+//! Helpers for tests: hex, and the files in `answers`.
+
+use crate::Hash;
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -25,4 +27,29 @@ pub(crate) fn from_hex(text: &str) -> Vec<u8> {
     (0..bytes.len() / 2)
         .map(|index| (digit(bytes[index * 2]) << 4) | digit(bytes[index * 2 + 1]))
         .collect()
+}
+
+/// The lines of one of the files in `answers`. Each has `N` fields, and "-" is
+/// an empty one.
+pub(crate) fn answers<const N: usize>(text: &'static str) -> Vec<[&'static str; N]> {
+    let rows: Vec<[&'static str; N]> = text
+        .lines()
+        .map(|line| {
+            let mut fields = line.split(' ').map(|field| if field == "-" { "" } else { field });
+            let row = std::array::from_fn(|_| fields.next().expect("too few fields"));
+            assert!(fields.next().is_none(), "too many fields");
+            row
+        })
+        .collect();
+    assert!(!rows.is_empty());
+    rows
+}
+
+pub(crate) fn hash_of(bits: u32) -> Hash {
+    match bits {
+        256 => Hash::Sha256,
+        384 => Hash::Sha384,
+        512 => Hash::Sha512,
+        _ => panic!("no such hash"),
+    }
 }

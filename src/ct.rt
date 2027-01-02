@@ -23,6 +23,17 @@ pub fn ct_eq(left: &[u8], right: &[u8]) -> bool
     black_box(diff) == 0
 }
 
+/// `yes` if `flag` is true, and otherwise `no`, without a branch on which it is.
+///
+/// Every byte of both is read. Like `ct_eq`, this is a best effort.
+#[total]
+pub fn ct_choose<const N: usize>(flag: bool, yes: &[u8; N], no: &[u8; N]) -> [u8; N]
+    ensures { result ≡ (if flag then yes.now else no.now) }
+{
+    let mask = black_box(0u8.wrapping_sub(flag as u8));
+    std::array::from_fn(|index| (yes[index] & mask) | (no[index] & !mask))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -35,6 +46,13 @@ mod tests {
         assert!(!ct_eq(b"Secret", b"secret"));
         assert!(!ct_eq(b"secret", b"secre"));
         assert!(!ct_eq(b"", b"x"));
+    }
+
+    #[test]
+    fn chooses_whole_values() {
+        let (yes, no) = (std::array::from_fn::<u8, 40, _>(|i| i as u8), [0xa5u8; 40]);
+        assert_eq!(ct_choose(true, &yes, &no), yes);
+        assert_eq!(ct_choose(false, &yes, &no), no);
     }
 
     #[test]

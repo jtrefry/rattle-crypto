@@ -1,0 +1,134 @@
+// Portions copyright The RustCrypto Project Developers (chacha20 0.10.2).
+// SPDX-License-Identifier: MIT
+
+//! The ChaCha20 stream cipher (RFC 8439, section 2).
+//!
+//! Every step is an addition, xor or rotate on fixed positions, so the time
+//! depends only on the length. Four blocks are made at once, each row of the
+//! state being a vector that has that row's number for each block.
+
+use std::hint::black_box;
+use std::simd::Simd;
+
+use crate::wipe::wipe_bytes;
+
+type Lanes = Simd<u32, 4>;
+
+/// Blocks made at once, and their bytes.
+const WIDTH: usize = 4;
+const CHUNK: usize = 64 * WIDTH;
+
+/// `expand 32-byte k`, as four little-endian words.
+const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
+
+fn words<const N: usize>(bytes: &[u8]) -> [u32; N] {
+    let mut out = [0u32; N];
+    for (slot, four) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+        if let [a, b, c, d] = four {
+            *slot = u32::from_le_bytes([*a, *b, *c, *d]);
+        }
+    }
+    out
+}
+
+fn rotate(a: Lanes, left: u32) -> Lanes {
+    (a << Lanes::splat(left)) | (a >> Lanes::splat(32 - left))
+}
+
+fn quarter(state: &mut [Lanes; 16], a: usize, b: usize, c: usize, d: usize) {
+    state[a] += state[b];
+    state[d] = rotate(state[d] ^ state[a], 16);
+    state[c] += state[d];
+    state[b] = rotate(state[b] ^ state[c], 12);
+    state[a] += state[b];
+    state[d] = rotate(state[d] ^ state[a], 8);
+    state[c] += state[d];
+    state[b] = rotate(state[b] ^ state[c], 7);
+}
+
+/// The next four blocks of the key stream, from block number `counter`.
+fn key_stream(key: &[u32; 8], counter: u32, nonce: &[u32; 3], out: &mut [u8; CHUNK]) {
+    let [k0, k1, k2, k3, k4, k5, k6, k7] = *key;
+    let [n0, n1, n2] = *nonce;
+    let [c0, c1, c2, c3] = CONSTANTS;
+    let mut start = [c0, c1, c2, c3, k0, k1, k2, k3, k4, k5, k6, k7, counter, n0, n1, n2].map(Lanes::splat);
+    start[12] += Lanes::from_array([0, 1, 2, 3]);
+    let mut state = start;
+    for _ in 0..10 {
+        quarter(&mut state, 0, 4, 8, 12);
+        quarter(&mut state, 1, 5, 9, 13);
+        quarter(&mut state, 2, 6, 10, 14);
+        quarter(&mut state, 3, 7, 11, 15);
+        quarter(&mut state, 0, 5, 10, 15);
+        quarter(&mut state, 1, 6, 11, 12);
+        quarter(&mut state, 2, 7, 8, 13);
+        quarter(&mut state, 3, 4, 9, 14);
+    }
+    for index in 0..16 {
+        let sum = (state[index] + start[index]).to_array();
+        for lane in 0..WIDTH {
+            let at = lane * 64 + index * 4;
+            out[at..at + 4].copy_from_slice(&sum[lane].to_le_bytes());
+        }
+    }
+    state.fill(Lanes::splat(0));
+    start.fill(Lanes::splat(0));
+    black_box((&mut state, &mut start));
+}
+
+/// Encrypt or decrypt `data` in place, with the key stream from block `counter`.
+///
+/// A key stream has 2^32 blocks, or 256 GB. The callers stay far below that.
+pub(crate) fn chacha20(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+    let mut key_words: [u32; 8] = words(key);
+    let nonce = words(nonce);
+    let mut counter = counter;
+    let mut stream = [0u8; CHUNK];
+    for chunk in data.chunks_mut(CHUNK) {
+        key_stream(&key_words, counter, &nonce, &mut stream);
+        for (byte, mask) in chunk.iter_mut().zip(&stream) {
+            *byte ^= *mask;
+        }
+        counter = counter.wrapping_add(WIDTH as u32);
+    }
+    wipe_bytes(&mut stream);
+    crate::wipe::wipe_words(&mut key_words);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{from_hex, hex};
+
+    /// RFC 8439, section 2.4.2.
+    #[test]
+    fn the_standards_example() {
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let nonce = [0, 0, 0, 0, 0, 0, 0, 0x4a, 0, 0, 0, 0];
+        let mut text = *b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        chacha20(&key, 1, &nonce, &mut text);
+        assert_eq!(
+            hex(&text),
+            "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b\
+             f91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d8\
+             07ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab7793736\
+             5af90bbf74a35be6b40b8eedf2785e42874d"
+        );
+    }
+
+    /// RFC 8439, section 2.3.2: one block, which has number 1.
+    #[test]
+    fn one_block_has_its_own_number() {
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let nonce: [u8; 12] = from_hex("000000090000004a00000000").try_into().unwrap();
+        let mut block = [0u8; 64];
+        chacha20(&key, 1, &nonce, &mut block);
+        assert_eq!(&hex(&block)[..64], "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e");
+        // The same bytes come from a longer stream, wherever they are in it.
+        for before in 1..12u32 {
+            let mut more = vec![0u8; 64 * before as usize + 64];
+            chacha20(&key, 1u32.wrapping_sub(before), &nonce, &mut more);
+            assert_eq!(more[more.len() - 64..], block);
+        }
+    }
+}

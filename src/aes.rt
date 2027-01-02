@@ -1,0 +1,414 @@
+// Portions copyright The RustCrypto Project Developers (aes 0.9.4), after the C
+// code of Alexandre Adomnicai and the S-box of Boyar, Peralta and Calik.
+// SPDX-License-Identifier: MIT
+
+//! AES-128 and AES-256 (FIPS 197), only to encrypt, which is all that GCM needs.
+//!
+//! The usual way to write AES looks up bytes in a table. Where a table entry
+//! lies in memory can show in how long the lookup takes, and that has given keys
+//! away. This version has no tables. It spreads the bits of four blocks over
+//! eight numbers, so that each number has one bit of every byte, and then works
+//! out the S-box with logic operations, for all 64 bytes at once.
+//!
+//! It also leaves out ShiftRows, by turning the round keys instead. See
+//! "Fixslicing AES-like Ciphers", <https://eprint.iacr.org/2020/1123>.
+
+use std::hint::black_box;
+
+/// Four blocks, spread out.
+type State = [u64; 8];
+
+/// Blocks encrypted at once, and their bytes.
+pub(crate) const AES_CHUNK: usize = 64;
+
+/// A mask for the four rows of a state, with one hexadecimal digit for each row.
+/// A bit of a digit is a column, which has one bit of each of the four blocks.
+const fn rows(first: u64, second: u64, third: u64, fourth: u64) -> u64 {
+    row(first) | (row(second) << 16) | (row(third) << 32) | (row(fourth) << 48)
+}
+
+const fn row(columns: u64) -> u64 {
+    (columns & 1) * 0xf | ((columns >> 1) & 1) * 0xf0 | ((columns >> 2) & 1) * 0xf00 | ((columns >> 3) & 1) * 0xf000
+}
+
+const fn all_rows(columns: u64) -> u64 {
+    rows(columns, columns, columns, columns)
+}
+
+/// Turn a state by a number of rows and columns.
+fn turn(x: u64, by_rows: u32, by_columns: u32) -> u64 {
+    x.rotate_right(by_rows * 16 + by_columns * 4)
+}
+
+fn swap_within(a: u64, shift: u32, mask: u64) -> u64 {
+    let t = (a ^ (a >> shift)) & mask;
+    a ^ t ^ (t << shift)
+}
+
+fn swap_between(t: &mut State, a: usize, b: usize, shift: u32, mask: u64) {
+    let moved = (t[a] ^ (t[b] >> shift)) & mask;
+    t[a] ^= moved;
+    t[b] ^= moved << shift;
+}
+
+fn shift_rows_1(state: &mut State) {
+    for x in state.iter_mut() {
+        *x = swap_within(*x, 8, const { rows(0x0, 0x1, 0x3, 0x2) });
+        *x = swap_within(*x, 4, const { rows(0x0, 0x5, 0x0, 0x5) });
+    }
+}
+
+fn shift_rows_2(state: &mut State) {
+    for x in state.iter_mut() {
+        *x = swap_within(*x, 8, const { rows(0x0, 0x3, 0x0, 0x3) });
+    }
+}
+
+fn shift_rows_3(state: &mut State) {
+    for x in state.iter_mut() {
+        *x = swap_within(*x, 8, const { rows(0x0, 0x2, 0x3, 0x1) });
+        *x = swap_within(*x, 4, const { rows(0x0, 0x5, 0x0, 0x5) });
+    }
+}
+
+/// Exchange rows and columns of bits. Doing it twice changes nothing.
+fn spread(t: &mut State) {
+    const ONES: u64 = 0x5555_5555_5555_5555;
+    const TWOS: u64 = 0x3333_3333_3333_3333;
+    const FOURS: u64 = 0x0f0f_0f0f_0f0f_0f0f;
+    swap_between(t, 1, 0, 1, ONES);
+    swap_between(t, 3, 2, 1, ONES);
+    swap_between(t, 5, 4, 1, ONES);
+    swap_between(t, 7, 6, 1, ONES);
+    swap_between(t, 2, 0, 2, TWOS);
+    swap_between(t, 3, 1, 2, TWOS);
+    swap_between(t, 6, 4, 2, TWOS);
+    swap_between(t, 7, 5, 2, TWOS);
+    swap_between(t, 4, 0, 4, FOURS);
+    swap_between(t, 5, 1, 4, FOURS);
+    swap_between(t, 6, 2, 4, FOURS);
+    swap_between(t, 7, 3, 4, FOURS);
+}
+
+/// Which byte of the 64 each byte of the eight numbers is, before the bits are
+/// spread. Number `n` has bytes of block `n % 4`, from its byte 0 or 4.
+const fn place(number: usize, byte: usize) -> usize {
+    (number % 4) * 16 + (number / 4) * 4 + (byte / 2) + (byte % 2) * 8
+}
+
+fn load(blocks: &[u8; AES_CHUNK]) -> State {
+    let mut state: State =
+        std::array::from_fn(|n| u64::from_le_bytes(std::array::from_fn(|byte| blocks[place(n % 8, byte % 8)])));
+    spread(&mut state);
+    state
+}
+
+fn store(mut state: State, blocks: &mut [u8; AES_CHUNK]) {
+    spread(&mut state);
+    for n in 0..8 {
+        let bytes = state[n].to_le_bytes();
+        for byte in 0..8 {
+            blocks[place(n, byte)] = bytes[byte];
+        }
+    }
+}
+
+fn add_key(state: &mut State, key: &State) {
+    for (x, k) in state.iter_mut().zip(key) {
+        *x ^= *k;
+    }
+}
+
+/// The S-box, without its four NOTs, which are in the round keys.
+fn sub_bytes(state: &mut State) {
+    let [u7, u6, u5, u4, u3, u2, u1, u0] = *state;
+    let y14 = u3 ^ u5;
+    let y13 = u0 ^ u6;
+    let y12 = y13 ^ y14;
+    let t1 = u4 ^ y12;
+    let y15 = t1 ^ u5;
+    let t2 = y12 & y15;
+    let y6 = y15 ^ u7;
+    let y20 = t1 ^ u1;
+    let y9 = u0 ^ u3;
+    let y11 = y20 ^ y9;
+    let t12 = y9 & y11;
+    let y7 = u7 ^ y11;
+    let y8 = u0 ^ u5;
+    let t0 = u1 ^ u2;
+    let y10 = y15 ^ t0;
+    let y17 = y10 ^ y11;
+    let t13 = y14 & y17;
+    let t14 = t13 ^ t12;
+    let y19 = y10 ^ y8;
+    let t15 = y8 & y10;
+    let t16 = t15 ^ t12;
+    let y16 = t0 ^ y11;
+    let y21 = y13 ^ y16;
+    let t7 = y13 & y16;
+    let y18 = u0 ^ y16;
+    let y1 = t0 ^ u7;
+    let y4 = y1 ^ u3;
+    let t5 = y4 & u7;
+    let t6 = t5 ^ t2;
+    let t18 = t6 ^ t16;
+    let t22 = t18 ^ y19;
+    let y2 = y1 ^ u0;
+    let t10 = y2 & y7;
+    let t11 = t10 ^ t7;
+    let t20 = t11 ^ t16;
+    let t24 = t20 ^ y18;
+    let y5 = y1 ^ u6;
+    let t8 = y5 & y1;
+    let t9 = t8 ^ t7;
+    let t19 = t9 ^ t14;
+    let t23 = t19 ^ y21;
+    let y3 = y5 ^ y8;
+    let t3 = y3 & y6;
+    let t4 = t3 ^ t2;
+    let t17 = t4 ^ y20;
+    let t21 = t17 ^ t14;
+    let t26 = t21 & t23;
+    let t27 = t24 ^ t26;
+    let t31 = t22 ^ t26;
+    let t25 = t21 ^ t22;
+    let t28 = t25 & t27;
+    let t29 = t28 ^ t22;
+    let z14 = t29 & y2;
+    let z5 = t29 & y7;
+    let t30 = t23 ^ t24;
+    let t32 = t31 & t30;
+    let t33 = t32 ^ t24;
+    let t35 = t27 ^ t33;
+    let t36 = t24 & t35;
+    let t38 = t27 ^ t36;
+    let t39 = t29 & t38;
+    let t40 = t25 ^ t39;
+    let t43 = t29 ^ t40;
+    let z3 = t43 & y16;
+    let tc12 = z3 ^ z5;
+    let z12 = t43 & y13;
+    let z13 = t40 & y5;
+    let z4 = t40 & y1;
+    let tc6 = z3 ^ z4;
+    let t34 = t23 ^ t33;
+    let t37 = t36 ^ t34;
+    let t41 = t40 ^ t37;
+    let z8 = t41 & y10;
+    let z17 = t41 & y8;
+    let t44 = t33 ^ t37;
+    let z0 = t44 & y15;
+    let z9 = t44 & y12;
+    let z10 = t37 & y3;
+    let z1 = t37 & y6;
+    let tc5 = z1 ^ z0;
+    let tc11 = tc6 ^ tc5;
+    let z11 = t33 & y4;
+    let t42 = t29 ^ t33;
+    let t45 = t42 ^ t41;
+    let z7 = t45 & y17;
+    let tc8 = z7 ^ tc6;
+    let z16 = t45 & y14;
+    let z6 = t42 & y11;
+    let tc16 = z6 ^ tc8;
+    let z15 = t42 & y9;
+    let tc20 = z15 ^ tc16;
+    let tc1 = z15 ^ z16;
+    let tc2 = z10 ^ tc1;
+    let tc21 = tc2 ^ z11;
+    let tc3 = z9 ^ tc2;
+    let s0 = tc3 ^ tc16;
+    let s3 = tc3 ^ tc11;
+    let s1 = s3 ^ tc16;
+    let tc13 = z13 ^ tc1;
+    let z2 = t33 & u7;
+    let tc4 = z0 ^ z2;
+    let tc7 = z12 ^ tc4;
+    let tc9 = z8 ^ tc7;
+    let tc10 = tc8 ^ tc9;
+    let tc17 = z14 ^ tc10;
+    let s5 = tc21 ^ tc17;
+    let tc26 = tc17 ^ tc20;
+    let s2 = tc26 ^ z17;
+    let tc14 = tc4 ^ tc12;
+    let tc18 = tc13 ^ tc14;
+    let s6 = tc10 ^ tc18;
+    let s7 = z12 ^ tc18;
+    let s4 = tc14 ^ s3;
+    *state = [s7, s6, s5, s4, s3, s2, s1, s0];
+}
+
+fn sub_bytes_nots(state: &mut State) {
+    for index in [0, 1, 5, 6] {
+        state[index] = !state[index];
+    }
+}
+
+/// MixColumns, for a state whose rows were not shifted in the last `round % 4`
+/// rounds. `first` and `second` turn it by one and by two rows, and by as many
+/// columns as those rows would have moved.
+fn mix_columns(state: &mut State, round: usize) {
+    let first = |x: u64| match round % 4 {
+        0 => turn(x, 1, 0),
+        1 => (turn(x, 1, 1) & const { all_rows(0x7) }) | (turn(x, 0, 1) & const { all_rows(0x8) }),
+        2 => (turn(x, 1, 2) & const { all_rows(0x3) }) | (turn(x, 0, 2) & const { all_rows(0xc) }),
+        _ => (turn(x, 1, 3) & const { all_rows(0x1) }) | (turn(x, 0, 3) & const { all_rows(0xe) }),
+    };
+    let second = |x: u64| match round % 2 {
+        0 => turn(x, 2, 0),
+        _ => (turn(x, 2, 2) & const { all_rows(0x3) }) | (turn(x, 1, 2) & const { all_rows(0xc) }),
+    };
+    let a = *state;
+    let b = a.map(first);
+    let c: State = std::array::from_fn(|i| a[i % 8] ^ b[i % 8]);
+    let d = c.map(second);
+    *state = [
+        b[0] ^ c[7] ^ d[0],
+        b[1] ^ c[0] ^ c[7] ^ d[1],
+        b[2] ^ c[1] ^ d[2],
+        b[3] ^ c[2] ^ c[7] ^ d[3],
+        b[4] ^ c[3] ^ c[7] ^ d[4],
+        b[5] ^ c[4] ^ d[5],
+        b[6] ^ c[5] ^ d[6],
+        b[7] ^ c[6] ^ d[7],
+    ];
+}
+
+/// The round keys. Dropping them wipes them.
+pub(crate) struct Aes {
+    keys: [State; 15],
+    /// 10 for AES-128 and 14 for AES-256.
+    rounds: usize,
+}
+
+impl Drop for Aes {
+    fn drop(&mut self) {
+        self.keys.fill([0; 8]);
+        black_box(self);
+    }
+}
+
+/// The same 16 bytes for each of the four blocks.
+fn load_key(bytes: &[u8]) -> State {
+    let mut four = [0u8; AES_CHUNK];
+    for (slot, byte) in four.iter_mut().zip(bytes.iter().cycle()) {
+        *slot = *byte;
+    }
+    let state = load(&four);
+    crate::wipe::wipe_bytes(&mut four);
+    state
+}
+
+impl Aes {
+    pub fn new_128(key: &[u8; 16]) -> Aes {
+        let mut keys = [[0; 8]; 15];
+        keys[0] = load_key(key);
+        for round in 1..11 {
+            keys[round] = next_key(&keys[round - 1], &keys[round - 1], Some(round - 1), 1);
+        }
+        Aes { keys: turned(keys, 10), rounds: 10 }
+    }
+
+    pub fn new_256(key: &[u8; 32]) -> Aes {
+        let (first, second) = key.split_at(16);
+        let mut keys = [[0; 8]; 15];
+        keys[0] = load_key(first);
+        keys[1] = load_key(second);
+        for round in 2..15 {
+            let even = round % 2 == 0;
+            keys[round] = next_key(
+                &keys[round - 1],
+                &keys[round - 2],
+                if even { Some(round / 2 - 1) } else { None },
+                if even { 1 } else { 0 },
+            );
+        }
+        Aes { keys: turned(keys, 14), rounds: 14 }
+    }
+
+    /// Encrypt four blocks, each by itself.
+    pub fn encrypt(&self, blocks: &mut [u8; AES_CHUNK]) {
+        let mut state = load(blocks);
+        add_key(&mut state, &self.keys[0]);
+        for (round, key) in self.keys.iter().enumerate().take(self.rounds).skip(1) {
+            sub_bytes(&mut state);
+            mix_columns(&mut state, round);
+            add_key(&mut state, key);
+        }
+        // Ten rounds and fourteen both leave the rows two shifts behind.
+        shift_rows_2(&mut state);
+        sub_bytes(&mut state);
+        if let Some(key) = self.keys.get(self.rounds) {
+            add_key(&mut state, key);
+        }
+        store(state, blocks);
+    }
+}
+
+/// A step of the key schedule: the last column of `last`, through the S-box and
+/// turned by `by_rows`, is added to the first column of `before`, and each
+/// column after it gets the one before it.
+fn next_key(last: &State, before: &State, constant: Option<usize>, by_rows: u32) -> State {
+    let mut key = *last;
+    sub_bytes(&mut key);
+    sub_bytes_nots(&mut key);
+    if let Some(number) = constant {
+        // The constants are 1, 2, 4 and so on to 0x80, then 0x1b and 0x36.
+        let bits = [1u8, 2, 4, 8, 16, 32, 64, 128, 0x1b, 0x36][number % 10];
+        for (place, x) in key.iter_mut().enumerate() {
+            if (bits >> (place % 8)) & 1 == 1 {
+                *x ^= const { rows(0x0, 0x8, 0x0, 0x0) };
+            }
+        }
+    }
+    std::array::from_fn(|i| {
+        let x = before[i % 8] ^ (const { all_rows(0x1) } & turn(key[i % 8], by_rows, 3));
+        x ^ (const { all_rows(0xe) } & (x << 4))
+            ^ (const { all_rows(0xc) } & (x << 8))
+            ^ (const { all_rows(0x8) } & (x << 12))
+    })
+}
+
+/// Round keys for a state whose rows are never shifted, and with the NOTs that
+/// `sub_bytes` leaves out.
+fn turned(mut keys: [State; 15], rounds: usize) -> [State; 15] {
+    for (round, key) in keys.iter_mut().enumerate().skip(1) {
+        if round < rounds {
+            match round % 4 {
+                1 => shift_rows_3(key),
+                2 => shift_rows_2(key),
+                3 => shift_rows_1(key),
+                _ => {}
+            }
+        }
+        sub_bytes_nots(key);
+    }
+    keys
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{from_hex, hex};
+
+    /// FIPS 197, appendix C.1 and C.3, in each of the four places. The other
+    /// three blocks hold other data, which must not matter.
+    #[test]
+    fn the_standards_examples_in_each_place() {
+        let plain = from_hex("00112233445566778899aabbccddeeff");
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let short = Aes::new_128(&key[..16].try_into().unwrap());
+        let long = Aes::new_256(&key);
+        for (aes, cipher) in [
+            (short, "69c4e0d86a7b0430d8cdb78070b4c55a"),
+            (long, "8ea2b7ca516745bfeafc49904b496089"),
+        ] {
+            for place in 0..4 {
+                let mut blocks: [u8; 64] = std::array::from_fn(|i| (i * 7 + place) as u8);
+                blocks[place * 16..place * 16 + 16].copy_from_slice(&plain);
+                aes.encrypt(&mut blocks);
+                assert_eq!(hex(&blocks[place * 16..place * 16 + 16]), cipher);
+            }
+        }
+    }
+}

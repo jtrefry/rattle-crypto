@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT
+
+//! The Poly1305 authenticator (RFC 8439, section 2.5).
+//!
+//! The message is cut into blocks of 16 bytes. Each block is a number, and the
+//! tag is a polynomial in those numbers, modulo 2^130 - 5. There are three
+//! operations: add a block, multiply, and finish. Each has a contract that says
+//! which number its result is, so no carry can be lost for any input. The way to
+//! multiply is that of OpenSSL's `poly1305.c` for 64-bit processors.
+
+use std::hint::black_box;
+
+/// A number below 2^131: `low + high * 2^128`.
+#[derive(Clone, Copy)]
+struct Number {
+    low: u128,
+    high: u64,
+}
+
+/// What the standard clears in the multiplier. Afterwards both of its halves
+/// are below 2^60, and the upper one is a multiple of 4.
+const CLAMP: u128 = 0x0fff_fffc_0fff_fffc_0fff_fffc_0fff_ffff;
+
+fn add_block(sum: Number, block: u128, top: u64) -> Number {
+    let (low, over) = sum.low.overflowing_add(block);
+    Number { low, high: sum.high + top + over as u64 }
+}
+
+/// `a * r`, as a number that is the same modulo 2^130 - 5.
+///
+/// 2^130 is 5 there. So 2^128 times the upper half of `r` is 5/4 of that half,
+/// and it is a multiple of 4.
+fn multiply(a: Number, r: u128) -> Number {
+    let (a0, a1) = (a.low & 0xffff_ffff_ffff_ffff, a.low >> 64);
+    let (r0, r1) = (r & 0xffff_ffff_ffff_ffff, r >> 64);
+    let folded = r1 + (r1 >> 2);
+    let high = u128::from(a.high);
+    let first = a0 * r0 + a1 * folded;
+    let second = a0 * r1 + a1 * r0 + high * folded + (first >> 64);
+    let third = high * r0 + (second >> 64);
+    // `third` counts 2^128s. Four of them are 5.
+    let low = (first & 0xffff_ffff_ffff_ffff) | (second << 64);
+    let (low, over) = low.overflowing_add((third >> 2) * 5);
+    Number { low, high: (third & 3) as u64 + over as u64 }
+}
+
+/// The number modulo 2^130 - 5, then `pad` more, modulo 2^128.
+fn finish(sum: Number, pad: u128) -> u128 {
+    // If 5 more reaches 2^130, then the number is not below the modulus, and its
+    // remainder is what is left of that without the 2^130.
+    let (less, over) = sum.low.overflowing_add(5);
+    let reaches = (sum.high + over as u64) >> 2;
+    let mask = black_box(0u128.wrapping_sub(u128::from(reaches)));
+    ((sum.low & !mask) | (less & mask)).wrapping_add(pad)
+}
+
+/// A tag in the making. Dropping it wipes it.
+pub(crate) struct Poly1305 {
+    sum: Number,
+    r: u128,
+    pad: u128,
+}
+
+impl Drop for Poly1305 {
+    fn drop(&mut self) {
+        self.sum = Number { low: 0, high: 0 };
+        self.r = 0;
+        self.pad = 0;
+        black_box(self);
+    }
+}
+
+/// Up to 16 bytes, little-endian.
+fn number(bytes: &[u8]) -> u128 {
+    let mut block = [0u8; 16];
+    for (slot, byte) in block.iter_mut().zip(bytes) {
+        *slot = *byte;
+    }
+    u128::from_le_bytes(block)
+}
+
+impl Poly1305 {
+    /// `key` is for one message only.
+    pub fn new(key: &[u8; 32]) -> Poly1305 {
+        let (r, pad) = key.split_at(16);
+        Poly1305 { sum: Number { low: 0, high: 0 }, r: number(r) & CLAMP, pad: number(pad) }
+    }
+
+    /// Add data, with zeros after it until its length is a multiple of 16. That
+    /// is how RFC 8439 pads what it encrypts.
+    pub fn update_padded(&mut self, data: &[u8]) {
+        for block in data.chunks(16) {
+            self.sum = multiply(add_block(self.sum, number(block), 1), self.r);
+        }
+    }
+
+    pub fn finalize(self) -> [u8; 16] {
+        finish(self.sum, self.pad).to_le_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{from_hex, hex};
+    use crate::vectors::POLY1305;
+
+    /// The edges of every carry, from a reference with Python's whole numbers.
+    #[test]
+    fn known_tags() {
+        for (key, data, tag) in POLY1305.iter() {
+            let mut poly = Poly1305::new(&from_hex(key).try_into().unwrap());
+            poly.update_padded(&from_hex(data));
+            assert_eq!(hex(&poly.finalize()), *tag);
+        }
+    }
+}

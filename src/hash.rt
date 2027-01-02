@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT
+
+//! One name for the three SHA-2 hashes, chosen while the program runs.
+//!
+//! A TLS connection only learns which hash to use from the other side, and a
+//! certificate says which one its signature uses. So these take a [`Hash`]
+//! as an argument, where [`Sha256`] and its siblings fix it in the type.
+
+use crate::sha256::{Sha256, BLOCK_LEN, DIGEST_LEN};
+use crate::sha512::{Sha384, Sha512, SHA384_LEN, SHA512_LEN, WIDE_BLOCK_LEN};
+use crate::wipe::wipe_bytes;
+
+/// Which SHA-2 hash to use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hash {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl Hash {
+    /// How many bytes a digest has: 32, 48 or 64.
+    #[total]
+    pub fn digest_len(self) -> usize
+        ensures small { 32 ≤ result × result ≤ 64 }
+    {
+        match self {
+            Hash::Sha256 => DIGEST_LEN,
+            Hash::Sha384 => SHA384_LEN,
+            Hash::Sha512 => SHA512_LEN,
+        }
+    }
+
+    /// How many bytes the hash takes in at a time. HMAC pads its key to this.
+    #[total]
+    pub(crate) fn block_len(self) -> usize
+        ensures small { 64 ≤ result × result ≤ 128 }
+    {
+        match self {
+            Hash::Sha256 => BLOCK_LEN,
+            Hash::Sha384 | Hash::Sha512 => WIDE_BLOCK_LEN,
+        }
+    }
+
+    /// The digest of `data`.
+    pub fn digest(self, data: &[u8]) -> Digest {
+        let mut hasher = Hasher::new(self);
+        hasher.update(data);
+        hasher.finalize()
+    }
+}
+
+/// A digest, or a key that came out of one. It is wiped when it is dropped, on a
+/// best-effort basis.
+#[derive(Clone)]
+pub struct Digest {
+    bytes: [u8; SHA512_LEN],
+    len: usize,
+}
+
+impl Digest {
+    /// As many zeros as `hash`'s digest has bytes.
+    pub fn zero(hash: Hash) -> Digest {
+        Digest { bytes: [0; SHA512_LEN], len: hash.digest_len() }
+    }
+
+    /// The bytes of the digest: 32, 48 or 64 of them.
+    pub fn as_slice(&self) -> &[u8] {
+        self.bytes.get(..self.len).unwrap_or(&[])
+    }
+
+    /// The same, to write to.
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.bytes.get_mut(..self.len).unwrap_or(&mut [])
+    }
+
+    fn of(bytes: &[u8]) -> Digest {
+        let mut out = Digest { bytes: [0; SHA512_LEN], len: bytes.len().min(SHA512_LEN) };
+        for (slot, byte) in out.bytes.iter_mut().zip(bytes) {
+            *slot = *byte;
+        }
+        out
+    }
+}
+
+impl Drop for Digest {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.bytes);
+    }
+}
+
+/// A streaming hasher for a [`Hash`]. Its clone goes on by itself, so one that is
+/// cloned and finished gives the digest so far.
+#[derive(Clone)]
+pub struct Hasher {
+    state: State,
+}
+
+#[derive(Clone)]
+enum State {
+    Sha256(Sha256),
+    Sha384(Sha384),
+    Sha512(Sha512),
+}
+
+impl Hasher {
+    pub fn new(hash: Hash) -> Hasher {
+        Hasher {
+            state: match hash {
+                Hash::Sha256 => State::Sha256(Sha256::new()),
+                Hash::Sha384 => State::Sha384(Sha384::new()),
+                Hash::Sha512 => State::Sha512(Sha512::new()),
+            },
+        }
+    }
+
+    /// Add `data` to the message.
+    pub fn update(&mut self, data: &[u8]) {
+        match &mut self.state {
+            State::Sha256(hasher) => hasher.update(data),
+            State::Sha384(hasher) => hasher.update(data),
+            State::Sha512(hasher) => hasher.update(data),
+        }
+    }
+
+    /// Finish the message and return its digest.
+    pub fn finalize(self) -> Digest {
+        match self.state {
+            State::Sha256(hasher) => Digest::of(&hasher.finalize()),
+            State::Sha384(hasher) => Digest::of(&hasher.finalize()),
+            State::Sha512(hasher) => Digest::of(&hasher.finalize()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{sha256, sha384, sha512};
+
+    #[test]
+    fn each_name_is_its_own_hash() {
+        let data = [7u8; 300];
+        for len in [0usize, 1, 64, 128, 300] {
+            let data = &data[..len];
+            assert_eq!(Hash::Sha256.digest(data).as_slice(), &sha256(data));
+            assert_eq!(Hash::Sha384.digest(data).as_slice(), &sha384(data));
+            assert_eq!(Hash::Sha512.digest(data).as_slice(), &sha512(data));
+        }
+        for hash in [Hash::Sha256, Hash::Sha384, Hash::Sha512] {
+            assert_eq!(Digest::zero(hash).as_slice(), &vec![0u8; hash.digest_len()][..]);
+            let mut first = Hasher::new(hash);
+            first.update(b"ab");
+            let so_far = first.clone().finalize();
+            assert_eq!(so_far.as_slice(), hash.digest(b"ab").as_slice());
+            first.update(b"c");
+            assert_eq!(first.finalize().as_slice(), hash.digest(b"abc").as_slice());
+        }
+    }
+}

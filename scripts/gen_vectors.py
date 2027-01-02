@@ -79,7 +79,7 @@ def hexblock(lines, start):
 
 
 lines = [l for l in (rfc / "rfc4231.txt").read_text().splitlines() if not l.startswith("\f") and "Nystrom" not in l and "RFC 4231" not in l]
-cases = []
+cases, wide = [], []
 for i, line in enumerate(lines):
     if re.match(r"^4\.\d+\.  Test Case \d", line):
         block = []
@@ -89,10 +89,44 @@ for i, line in enumerate(lines):
             block.append(j)
         get = lambda label: next(hexblock(lines, j) for j in block if lines[j].strip().startswith(label))
         cases.append((get("Key"), get("Data ="), get("HMAC-SHA-256 =")))
+        wide.append([(bits, get("Key"), get("Data ="), get("HMAC-SHA-%d =" % bits)) for bits in (384, 512)])
 check(len(cases) == 7, "rfc4231 count")
 for number, (key, data, mac) in enumerate(cases, 1):
     full = hmac.new(bytes.fromhex(key), bytes.fromhex(data), "sha256").hexdigest()
     check(full.startswith(mac) and (len(mac) == 64 or number == 5), "rfc4231 case %d" % number)
+
+# Case 5 lists only the start of the tag.
+wide = [case for number, pair in enumerate(wide, 1) for case in pair if number != 5]
+check(len(wide) == 12, "rfc4231 wide count")
+for bits, key, data, mac in wide:
+    check(hmac.new(bytes.fromhex(key), bytes.fromhex(data), "sha%d" % bits).hexdigest() == mac, "rfc4231 wide")
+
+# RFC 5869 HKDF with SHA-256: test cases 1 to 3.
+lines = [l for l in (rfc / "rfc5869.txt").read_text().splitlines()
+         if l.strip() and not re.match(r"^\f|^RFC 5869|^Krawczyk", l)]
+hkdf = []
+for i, line in enumerate(lines):
+    if re.match(r"^A\.[123]\.  Test Case", line):
+        found, label = {}, None
+        for text in lines[i + 1 :]:
+            if re.match(r"^A\.\d", text):
+                break
+            m = re.match(r"^\s+(IKM|salt|info|PRK|OKM)\s+= (?:0x)?([0-9a-f]*)", text)
+            more = re.match(r"^\s+(?:0x)?([0-9a-f]+)(?: \(\d+ octets\))?$", text)
+            if m:
+                label = m.group(1)
+                found[label] = m.group(2)
+            elif more and label:
+                found[label] += more.group(1)
+        ikm, salt, info, prk, okm = (found[k] for k in ("IKM", "salt", "info", "PRK", "OKM"))
+        check(hmac.new(bytes.fromhex(salt), bytes.fromhex(ikm), "sha256").hexdigest() == prk, "rfc5869 key")
+        made, block = b"", b""
+        for count in range(1, 4):
+            block = hmac.new(bytes.fromhex(prk), block + bytes.fromhex(info) + bytes([count]), "sha256").digest()
+            made += block
+        check(made.hex().startswith(okm) and len(okm) in (84, 164), "rfc5869 output")
+        hkdf.append((ikm, salt, info, prk, okm))
+check(len(hkdf) == 3, "rfc5869 count")
 
 # RFC 7914 PBKDF2-HMAC-SHA-256.
 t = (rfc / "rfc7914.txt").read_text()
@@ -191,17 +225,49 @@ keccak_sweep = keccak_ref(b"".join(keccak_ref(pattern(n), 0x01) for n in range(3
 sha3_sweep = keccak_ref(b"".join(hashlib.sha3_256(pattern(n)).digest() for n in range(301)), 0x01).hex()
 
 
-# SHA-384.
-sha384_cases = {}
-for kind, count, chosen in (("Short", 129, range(0, 129, 4)), ("Long", 128, [0, 1, 7, 127])):
-    found = []
-    for c in rsp(nist / ("SHA384%sMsg.rsp" % kind)):
-        msg = c["Msg"][: int(c["Len"]) // 8 * 2]
-        check(hashlib.sha384(bytes.fromhex(msg)).hexdigest() == c["MD"], "sha384 " + c["Len"])
-        found.append((msg, c["MD"]))
-    check(len(found) == count, "sha384 count")
-    sha384_cases[kind] = [found[i] for i in chosen]
-sha384_sweep = hashlib.sha384(b"".join(hashlib.sha384(pattern(n)).digest() for n in range(301))).hexdigest()
+sha3_512_sweep = hashlib.sha3_256(b"".join(hashlib.sha3_512(pattern(n)).digest() for n in range(301))).hexdigest()
+shake128_sweep = hashlib.sha3_256(b"".join(hashlib.shake_128(pattern(n)).digest(168) for n in range(301))).hexdigest()
+shake256_sweep = hashlib.sha3_256(b"".join(hashlib.shake_256(pattern(n)).digest(136) for n in range(301))).hexdigest()
+shake128_long = hashlib.shake_128(b"abc").hexdigest(5 * 168)
+
+
+# SHA-384 and SHA-512.
+wide_cases, wide_sweep = {}, {}
+for bits in (384, 512):
+    for kind, count, chosen in (("Short", 129, range(0, 129, 4)), ("Long", 128, [0, 1, 7, 127])):
+        found = []
+        for c in rsp(nist / ("SHA%d%sMsg.rsp" % (bits, kind))):
+            msg = c["Msg"][: int(c["Len"]) // 8 * 2]
+            check(hashlib.new("sha%d" % bits, bytes.fromhex(msg)).hexdigest() == c["MD"], "sha%d %s" % (bits, c["Len"]))
+            found.append((msg, c["MD"]))
+        check(len(found) == count, "sha%d count" % bits)
+        wide_cases[bits, kind] = [found[i] for i in chosen]
+    digests = b"".join(hashlib.new("sha%d" % bits, pattern(n)).digest() for n in range(301))
+    wide_sweep[bits] = hashlib.new("sha%d" % bits, digests).hexdigest()
+
+
+# Poly1305 with Python's whole numbers, checked against RFC 8439, section
+# 2.5.2. Zeros follow the data here, as RFC 8439 does when it encrypts.
+def poly1305(key, data, pad):
+    r = int.from_bytes(key[:16], "little") & 0x0ffffffc0ffffffc0ffffffc0fffffff
+    total = 0
+    for at in range(0, len(data), 16):
+        block = data[at : at + 16]
+        block = block.ljust(16, b"\0") + b"\x01" if pad else block + b"\x01"
+        total = (total + int.from_bytes(block, "little")) * r % (2**130 - 5)
+    return ((total + int.from_bytes(key[16:], "little")) % 2**128).to_bytes(16, "little")
+
+
+check(poly1305(bytes.fromhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"),
+               b"Cryptographic Forum Research Group", False).hex() == "a8061dc1305136c6c22b8baf0c0127a9", "rfc8439")
+poly = []
+for r in ("00" * 16, "02" + "00" * 15, "01" + "00" * 15, "ff" * 16, "fb" * 16, "00" * 8 + "04" + "00" * 7,
+          "01" + "00" * 7 + "04" + "00" * 7, hashlib.sha256(b"r").hexdigest()[:32]):
+    for pad in ("00" * 16, "ff" * 16, hashlib.sha256(b"pad").hexdigest()[:32]):
+        for data in ("", "ff" * 16, "fb" + "ff" * 15, "fa" + "ff" * 15, "fd" + "ff" * 15, "ff" * 48, "ff" * 16 + "f0" + "ff" * 15 + "11" + "00" * 15,
+                     "ff" * 16 + "fbfefefefefefefefefefefefefefefe" + "01" * 16, "ff" * 1024, pattern(301).hex(),
+                     "e33594d7505e43b900000000000000003394d7505e4379cd01000000000000000000000000000000000000000000000001000000000000000000000000000000"):
+            poly.append((r + pad, data, poly1305(bytes.fromhex(r + pad), bytes.fromhex(data), True).hex()))
 
 
 # ECDSA on secp256k1. This plain reference signs with RFC 6979 nonces. It is
@@ -424,16 +490,45 @@ w("/// messages, and over their SHA3-256 digests.")
 w("pub(crate) const KECCAK256_SWEEP: &str = %s;" % lit(keccak_sweep))
 w("pub(crate) const SHA3_256_SWEEP: &str = %s;" % lit(sha3_sweep))
 w("")
-w("/// A sample of NIST SHA384ShortMsg.rsp and SHA384LongMsg.rsp.")
-for name, rows in (("SHORT", sha384_cases["Short"]), ("LONG", sha384_cases["Long"])):
-    w("pub(crate) const SHA384_%s_MSG: [(&str, &str); %d] = [" % (name, len(rows)))
-    for m, d in rows:
-        w("    (%s, %s)," % (lit(m), lit(d)))
-    w("];")
+w("/// SHA3-256 over what the other sponges give for the 0 to 300 byte pattern")
+w("/// messages: SHA3-512's digests, and a block of each SHAKE's output.")
+w("pub(crate) const SHA3_512_SWEEP: &str = %s;" % lit(sha3_512_sweep))
+w("pub(crate) const SHAKE128_SWEEP: &str = %s;" % lit(shake128_sweep))
+w("pub(crate) const SHAKE256_SWEEP: &str = %s;" % lit(shake256_sweep))
 w("")
-w("/// SHA-384 over the SHA-384 digests of the 0 to 300 byte pattern messages.")
-w("pub(crate) const SHA384_SWEEP: &str = %s;" % lit(sha384_sweep))
+w("/// Five blocks of SHAKE128's output for `abc`.")
+w("pub(crate) const SHAKE128_LONG: &str = %s;" % lit(shake128_long))
 w("")
+w("/// Poly1305 from the script's reference: key, data, tag.")
+w("pub(crate) const POLY1305: [(&str, &str, &str); %d] = [" % len(poly))
+for k, d, m in poly:
+    w("    (%s, %s, %s)," % (lit(k), lit(d), lit(m)))
+w("];")
+w("")
+w("/// RFC 4231 with the other hashes, without case 5: hash, key, data, tag.")
+w("pub(crate) const RFC4231_WIDE: [(u32, &str, &str, &str); %d] = [" % len(wide))
+for bits, k, d, m in wide:
+    w("    (%d, %s, %s, %s)," % (bits, lit(k), lit(d), lit(m)))
+w("];")
+w("")
+w("/// RFC 5869 test cases 1 to 3: secret, salt, info, key, output.")
+w("pub(crate) const RFC5869: [(&str, &str, &str, &str, &str); 3] = [")
+for row in hkdf:
+    w("    (%s)," % ", ".join(map(lit, row)))
+w("];")
+w("")
+for bits in (384, 512):
+    w("/// A sample of NIST SHA%dShortMsg.rsp and SHA%dLongMsg.rsp." % (bits, bits))
+    for kind in ("Short", "Long"):
+        rows = wide_cases[bits, kind]
+        w("pub(crate) const SHA%d_%s_MSG: [(&str, &str); %d] = [" % (bits, kind.upper(), len(rows)))
+        for m, d in rows:
+            w("    (%s, %s)," % (lit(m), lit(d)))
+        w("];")
+    w("")
+    w("/// SHA-%d over the SHA-%d digests of the 0 to 300 byte pattern messages." % (bits, bits))
+    w("pub(crate) const SHA%d_SWEEP: &str = %s;" % (bits, lit(wide_sweep[bits])))
+    w("")
 w("/// secp256k1 private key, hash, public key, signature, and odd bit, from the")
 w("/// script's reference signer.")
 w("pub(crate) const ECDSA_SIGN: [(&str, &str, &str, &str, bool); %d] = [" % len(ecdsa_sign))

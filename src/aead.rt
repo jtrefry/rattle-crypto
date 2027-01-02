@@ -1,0 +1,215 @@
+// Portions copyright The RustCrypto Project Developers (aes-gcm 0.11.1,
+// chacha20poly1305 0.11.0).
+// SPDX-License-Identifier: MIT
+
+//! Encryption that also notices every change: AES-128-GCM and AES-256-GCM (NIST
+//! SP 800-38D), and ChaCha20-Poly1305 (RFC 8439).
+
+use crate::aes::{Aes, AES_CHUNK};
+use crate::chacha20::chacha20;
+use crate::ct::ct_eq;
+use crate::ghash::GhashKey;
+use crate::poly1305::Poly1305;
+use crate::wipe::wipe_bytes;
+
+/// Bytes of a tag.
+pub const TAG_LEN: usize = 16;
+/// Bytes of a nonce.
+pub const NONCE_LEN: usize = 12;
+
+/// The most bytes for one nonce. After 2^32 blocks the key stream would start
+/// again, and GCM needs two of those blocks for itself.
+const MOST: u64 = ((1 << 32) - 2) * 16;
+
+/// A key, and the cipher that it is for. Dropping it wipes it.
+pub struct AeadKey {
+    cipher: Cipher,
+}
+
+enum Cipher {
+    Gcm { aes: Aes, ghash: GhashKey },
+    ChaCha { key: [u8; 32] },
+}
+
+impl Drop for AeadKey {
+    fn drop(&mut self) {
+        // The parts of `Gcm` wipe themselves.
+        if let Cipher::ChaCha { key } = &mut self.cipher {
+            wipe_bytes(key);
+        }
+    }
+}
+
+impl AeadKey {
+    pub fn aes_128_gcm(key: &[u8; 16]) -> AeadKey {
+        AeadKey::gcm(Aes::new_128(key))
+    }
+
+    pub fn aes_256_gcm(key: &[u8; 32]) -> AeadKey {
+        AeadKey::gcm(Aes::new_256(key))
+    }
+
+    /// The fastest of the three here, because Rattle can't use a processor's
+    /// instructions for AES.
+    pub fn chacha20_poly1305(key: &[u8; 32]) -> AeadKey {
+        AeadKey { cipher: Cipher::ChaCha { key: *key } }
+    }
+
+    fn gcm(aes: Aes) -> AeadKey {
+        let mut blocks = [0u8; AES_CHUNK];
+        aes.encrypt(&mut blocks);
+        let mut first = [0u8; 16];
+        for (slot, byte) in first.iter_mut().zip(&blocks) {
+            *slot = *byte;
+        }
+        let ghash = GhashKey::new(&first);
+        wipe_bytes(&mut blocks);
+        wipe_bytes(&mut first);
+        AeadKey { cipher: Cipher::Gcm { aes, ghash } }
+    }
+
+    /// Encrypt `data` in place, and make the tag for it and for `extra`, which
+    /// stays readable. `None` if `data` has more than 64 GB.
+    ///
+    /// Never use the same nonce twice with one key. If you do, then anyone who
+    /// sees both texts can find out what is in them and can change them.
+    pub fn seal(&self, nonce: &[u8; NONCE_LEN], extra: &[u8], data: &mut [u8]) -> Option<[u8; TAG_LEN]> {
+        if data.len() as u64 > MOST {
+            return None;
+        }
+        self.apply(nonce, data);
+        Some(self.tag(nonce, extra, data))
+    }
+
+    /// Check the tag, and only if it is right, decrypt `data` in place. If this
+    /// returns `false`, `data` is as it was, and is still encrypted.
+    pub fn open(&self, nonce: &[u8; NONCE_LEN], extra: &[u8], data: &mut [u8], tag: &[u8; TAG_LEN]) -> bool {
+        if data.len() as u64 > MOST || !ct_eq(&self.tag(nonce, extra, data), tag) {
+            return false;
+        }
+        self.apply(nonce, data);
+        true
+    }
+
+    fn apply(&self, nonce: &[u8; NONCE_LEN], data: &mut [u8]) {
+        match &self.cipher {
+            Cipher::Gcm { aes, .. } => aes_counter(aes, nonce, 2, data),
+            Cipher::ChaCha { key } => chacha20(key, 1, nonce, data),
+        }
+    }
+
+    fn tag(&self, nonce: &[u8; NONCE_LEN], extra: &[u8], data: &[u8]) -> [u8; TAG_LEN] {
+        match &self.cipher {
+            Cipher::Gcm { aes, ghash } => {
+                let mut tag = ghash.hash(extra, data).to_be_bytes();
+                aes_counter(aes, nonce, 1, &mut tag);
+                tag
+            }
+            Cipher::ChaCha { key } => {
+                let mut once = [0u8; 32];
+                chacha20(key, 0, nonce, &mut once);
+                let mut poly = Poly1305::new(&once);
+                wipe_bytes(&mut once);
+                poly.update_padded(extra);
+                poly.update_padded(data);
+                let lengths = u128::from(extra.len() as u64) | (u128::from(data.len() as u64) << 64);
+                poly.update_padded(&lengths.to_le_bytes());
+                poly.finalize()
+            }
+        }
+    }
+}
+
+/// Add the key stream that AES makes from block number `counter`.
+fn aes_counter(aes: &Aes, nonce: &[u8; NONCE_LEN], counter: u32, data: &mut [u8]) {
+    let mut counter = counter;
+    let mut stream = [0u8; AES_CHUNK];
+    for chunk in data.chunks_mut(AES_CHUNK) {
+        for block in stream.chunks_exact_mut(16) {
+            for (slot, byte) in block.iter_mut().zip(nonce.iter().chain(&counter.to_be_bytes())) {
+                *slot = *byte;
+            }
+            counter = counter.wrapping_add(1);
+        }
+        aes.encrypt(&mut stream);
+        for (byte, mask) in chunk.iter_mut().zip(&stream) {
+            *byte ^= *mask;
+        }
+    }
+    wipe_bytes(&mut stream);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{answers, from_hex, hex};
+
+    fn check(make: impl Fn(&[u8]) -> AeadKey, text: &'static str) {
+        for [key, nonce, extra, plain, cipher, tag, valid] in answers(text) {
+            let key = make(&from_hex(key));
+            let nonce: [u8; 12] = from_hex(nonce).try_into().unwrap();
+            let (extra, tag) = (from_hex(extra), from_hex(tag).try_into().unwrap());
+            let mut data = from_hex(cipher);
+            assert_eq!(key.open(&nonce, &extra, &mut data, &tag), valid == "1");
+            // What fails is left encrypted.
+            assert_eq!(hex(&data), if valid == "1" { plain } else { cipher });
+            let mut data = from_hex(plain);
+            let made = key.seal(&nonce, &extra, &mut data).unwrap();
+            assert_eq!(hex(&data) == cipher && made == tag, valid == "1");
+        }
+    }
+
+    #[test]
+    fn wycheproof_aes_gcm() {
+        check(
+            |key| match key.len() {
+                16 => AeadKey::aes_128_gcm(key.try_into().unwrap()),
+                _ => AeadKey::aes_256_gcm(key.try_into().unwrap()),
+            },
+            include_str!("answers/aes_gcm.txt"),
+        );
+    }
+
+    #[test]
+    fn wycheproof_chacha20_poly1305() {
+        check(
+            |key| AeadKey::chacha20_poly1305(key.try_into().unwrap()),
+            include_str!("answers/chacha20_poly1305.txt"),
+        );
+    }
+
+    #[test]
+    fn a_change_to_any_bit_is_noticed() {
+        for key in [AeadKey::aes_128_gcm(&[1; 16]), AeadKey::aes_256_gcm(&[2; 32]), AeadKey::chacha20_poly1305(&[3; 32])] {
+            let mut sealed = *b"twenty bytes of text";
+            let tag = key.seal(&[4; 12], b"extra", &mut sealed).unwrap();
+            let mut data = sealed;
+            assert!(key.open(&[4; 12], b"extra", &mut data, &tag));
+            assert_eq!(&data, b"twenty bytes of text");
+            for bit in 0..8 {
+                for index in 0..20 {
+                    let mut data = sealed;
+                    data[index] ^= 1 << bit;
+                    assert!(!key.open(&[4; 12], b"extra", &mut data, &tag));
+                }
+                for index in 0..16 {
+                    let mut wrong = tag;
+                    wrong[index] ^= 1 << bit;
+                    assert!(!key.open(&[4; 12], b"extra", &mut sealed.clone(), &wrong));
+                }
+                for index in 0..12 {
+                    let mut wrong = [4; 12];
+                    wrong[index] ^= 1 << bit;
+                    assert!(!key.open(&wrong, b"extra", &mut sealed.clone(), &tag));
+                }
+                for index in 0..5 {
+                    let mut wrong = *b"extra";
+                    wrong[index] ^= 1 << bit;
+                    assert!(!key.open(&[4; 12], &wrong, &mut sealed.clone(), &tag));
+                }
+            }
+            // Moving the line between the two parts is a change too.
+            assert!(!key.open(&[4; 12], b"extr", &mut sealed.clone(), &tag));
+        }
+    }
+}
