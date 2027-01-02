@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MIT
+
+//! Does one thing with secrets, for `scripts/timing.py`, which looks at every step
+//! of it. `main.c` calls this.
+
+#![dialect(Rust)]
+
+use std::alloc::Heap;
+
+use crypto::{
+    ct_eq, hkdf_expand, hkdf_extract, hmac, mlkem768_encapsulate, AeadKey, Hash, MlKem768, P256Key, SigningKey, X25519Key,
+};
+
+#[global_allocator]
+static HEAP: Heap = Heap;
+
+fn array<const N: usize>(bytes: &[u8], from: usize) -> [u8; N] {
+    let mut out = [0u8; N];
+    out.copy_from_slice(&bytes[from..from + N]);
+    out
+}
+
+/// Encrypt the bytes after the key, and decrypt them again.
+fn aead(key: &AeadKey, data: &[u8]) -> Vec<u8> {
+    let mut data = data.to_vec();
+    let tag = key.seal(&[1; 12], b"extra", &mut data).expect("too long");
+    let mut again = data.clone();
+    let opened = key.open(&[1; 12], b"extra", &mut again, &tag);
+    data.extend_from_slice(&tag);
+    data.push(opened as u8);
+    data
+}
+
+/// Do what `name` says with a secret, and give back how long the result is.
+#[unsafe(no_mangle)]
+pub extern "C" fn steps(name_len: usize, name: &[u8; 32], secret: &[u8; 1088], out: &mut [u8; 4096]) -> usize {
+    let made = work(std::str::from_utf8(&name[..name_len]).expect("a name"), secret);
+    out[..made.len()].copy_from_slice(&made);
+    made.len()
+}
+
+fn work(name: &str, secret: &[u8; 1088]) -> Vec<u8> {
+    match name {
+        "x25519" => {
+            let key = X25519Key::new(&array(secret, 0));
+            let other = *X25519Key::new(&[7; 32]).public();
+            [&key.public()[..], &key.agree(&other).expect("a secret")].concat()
+        }
+        "p256_agree" => {
+            let other = *P256Key::new(&[7; 32]).expect("a key").public();
+            P256Key::new(&array(secret, 0)).expect("a key").agree(&other).expect("a secret").to_vec()
+        }
+        "p256_sign" => P256Key::new(&array(secret, 0)).expect("a key").sign(b"a message"),
+        "secp256k1_sign" => SigningKey::new(&array(secret, 0)).expect("a key").sign(&[9; 32]).bytes.to_vec(),
+        // A seed also decides the public key, so only what is encrypted changes.
+        "mlkem_encapsulate" => {
+            let public = *MlKem768::new(&[3; 64]).public();
+            let (ciphertext, shared) = mlkem768_encapsulate(&public, &array(secret, 0)).expect("a good key");
+            [&ciphertext[..], &shared].concat()
+        }
+        "mlkem_open" => MlKem768::new(&[3; 64]).open(&array(secret, 0)).to_vec(),
+        "aes_128_gcm" => aead(&AeadKey::aes_128_gcm(&array(secret, 0)), &secret[32..300]),
+        "aes_256_gcm" => aead(&AeadKey::aes_256_gcm(&array(secret, 0)), &secret[32..300]),
+        "chacha20_poly1305" => aead(&AeadKey::chacha20_poly1305(&array(secret, 0)), &secret[32..300]),
+        "hkdf" => {
+            let mut out = vec![0u8; 200];
+            for hash in [Hash::Sha256, Hash::Sha384, Hash::Sha512] {
+                let key = hkdf_extract(hash, &secret[..32], &secret[32..300]);
+                hkdf_expand(hash, key.as_slice(), &[b"info"], &mut out);
+                out.extend_from_slice(hmac(hash, &secret[..200], secret).as_slice());
+                out.truncate(200);
+            }
+            out
+        }
+        "ct_eq" => vec![ct_eq(secret, &[0x55; 1088]) as u8],
+        _ => panic!("no such thing"),
+    }
+}
