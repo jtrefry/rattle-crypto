@@ -70,7 +70,9 @@ impl Digest {
     }
 
     /// The same, to write to. [`hkdf_expand`](crate::hkdf_expand) fills it.
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub fn as_mut_slice(&mut self) -> &mut [u8]
+        ensures { length result.old ≤ 64 }
+    {
         self.bytes.get_mut(..self.len).unwrap_or(&mut [])
     }
 

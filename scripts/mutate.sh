@@ -215,6 +215,7 @@ mutants=(
 refused=(
   'ct.rt @@ for index in 0..left.len() { @@ for index in 1..left.len() { @@ proof: a comparison that skips a byte'
   'ct.rt @@ for index in 0..N { @@ for index in 1..N { @@ proof: a choice that skips a byte'
+  'hkdf.rt @@ if out.len() > digest_len * 255 { @@ if out.len() > digest_len * 254 { @@ proof: hkdf refuses a length that it can fill'
   'wipe.rt @@ bytes.fill(0); @@ bytes.fill(1); @@ proof: wiping'
   'mlkem.rt @@ 1_290_167 @@ 1_290_168 @@ proof: ml-kem remainder'
   'mlkem.rt @@ 10_321_340 @@ 10_321_339 @@ proof: ml-kem quotient'

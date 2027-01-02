@@ -190,6 +190,7 @@ The first build takes 10 minutes or more, because it also checks the proofs of R
   - Poly1305's arithmetic never loses a carry.
   - ML-KEM's arithmetic gives the remainders and roundings that the standard defines. And its secret is the real one exactly when the whole ciphertext matches, and otherwise another one.
   - An RSA signature that is longer or shorter than the key is always refused.
+  - `hkdf_expand` always fills a key of up to 8,160 bytes. So it can't fail for a key that a protocol needs.
   - `zeroize` sets every byte to zero.
 
   It does not prove how long any of this takes, that the optimizer keeps the writes of `zeroize`, or that no other copy of a secret is left in memory. It also does not prove that the functions which use this arithmetic put it together as the standards say. For everything else, we use tests. [Rattle's threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) explains what the proofs assume.

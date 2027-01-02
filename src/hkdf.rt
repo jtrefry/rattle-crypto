@@ -80,7 +80,9 @@ pub fn hkdf_extract(hash: Hash, salt: &[u8], secret: &[u8]) -> Digest {
 ///
 /// The standard allows up to 255 digests of output. For more, it returns
 /// `false` and leaves `out` all zeros.
-pub fn hkdf_expand(hash: Hash, key: &[u8], info: &[&[u8]], out: &mut [u8]) -> bool {
+pub fn hkdf_expand(hash: Hash, key: &[u8], info: &[&[u8]], out: &mut [u8]) -> bool
+    ensures fits { length out.old ≤ 32 * 255 → result ≡ true }
+{
     wipe_bytes(out);
     let digest_len = hash.digest_len();
     if out.len() > digest_len * 255 {
