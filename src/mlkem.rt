@@ -1,4 +1,4 @@
-// Portions copyright Cryspen Sarl (libcrux-ml-kem 0.0.13).
+// Portions copyright Cryspen Sarl (libcrux-ml-kem 0.0.13), changed as said below.
 // SPDX-License-Identifier: MIT AND Apache-2.0
 
 //! ML-KEM-768 (FIPS 203), the key exchange that a quantum computer can't break.

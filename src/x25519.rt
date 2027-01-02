@@ -189,6 +189,20 @@ mod tests {
         assert_eq!(FIELD.leave(&FIELD.mul(&wide, &wide)), small(1));
     }
 
+    /// Keys always have a lowest bit of 0. Here the numbers are also odd.
+    #[test]
+    fn the_ladder_works_for_every_number() {
+        let nine = small(9);
+        assert_eq!(ladder(&small(0), &nine), small(0));
+        assert_eq!(ladder(&small(1), &nine), nine);
+        for (a, b) in [(2u64, 3u64), (3, 5), (7, 8), (1 << 31, 0xffff_ffff)] {
+            let (left, right) = (ladder(&small(b), &nine), ladder(&small(a), &nine));
+            assert_eq!(ladder(&small(a), &left), ladder(&small(b), &right));
+            assert_eq!(ladder(&small(a * b), &nine), ladder(&small(a), &left));
+            assert_ne!(left, right);
+        }
+    }
+
     #[test]
     fn the_bits_that_are_not_used_change_nothing() {
         let key = [0x35u8; 32];

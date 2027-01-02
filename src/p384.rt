@@ -70,6 +70,10 @@ mod tests {
                 0x0000000040000000, 0xbfffffffc0000000, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
                 0x3fffffffffffffff,
             ],
+            &[
+                0xa81fdabee6ab5c78, 0x7f0a104c89704773, 0x257315969ef01ba2, 0x86388ad5240719a5, 0xf3aef6338719b2c4,
+                0x2261b2bf605c22f2,
+            ],
         );
     }
 }

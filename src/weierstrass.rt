@@ -221,11 +221,19 @@ pub(crate) fn join<const N: usize>(first: &Limbs<N>, second: &Limbs<N>, out: &mu
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::modular::small;
+    use crate::modular::{add_scaled, small};
 
     /// What must be true of each curve. `b`, `x` and `y` are the numbers as the
-    /// standard gives them, and `root` is `(p + 1) / 4`.
-    pub(crate) fn check_curve<const N: usize>(curve: &Curve<N>, b: &Limbs<N>, x: &Limbs<N>, y: &Limbs<N>, root: &Limbs<N>) {
+    /// standard gives them, `root` is `(p + 1) / 4`, and `low` is the `x` of a
+    /// point whose `y` is 1.
+    pub(crate) fn check_curve<const N: usize>(
+        curve: &Curve<N>,
+        b: &Limbs<N>,
+        x: &Limbs<N>,
+        y: &Limbs<N>,
+        root: &Limbs<N>,
+        low: &Limbs<N>,
+    ) {
         let (f, zero) = (&curve.field, [0u64; N]);
         for m in [&curve.field, &curve.order] {
             assert_eq!(m.m[0].wrapping_mul(m.inv), u64::MAX);
@@ -257,8 +265,11 @@ pub(crate) mod tests {
         let zero_y = f.leave(&f.pow(&curve.b, root));
         assert!(curve.public(&bytes(&zero, &zero_y)).is_some());
         assert!(curve.public(&bytes(&f.m, &zero_y)).is_none());
-        // And a y written out of range.
-        assert!(curve.public(&bytes(x, &[u64::MAX; N])).is_none());
+        // And the same for y, with 1 and p + 1.
+        let (above, over) = add_scaled(&f.m, &small(1), 1);
+        assert_eq!(over, 0);
+        assert!(curve.public(&bytes(low, &small(1))).is_some());
+        assert!(curve.public(&bytes(low, &above)).is_none());
 
         let none = curve.identity();
         let at = |p: &Point<N>| curve.affine(p);

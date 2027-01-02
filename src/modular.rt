@@ -82,7 +82,7 @@ pub(crate) fn subtract<const N: usize>(a: &Limbs<N>, b: &Limbs<N>) -> (Limbs<N>,
 
 /// `a + b * c`, and the limb that does not fit.
 #[total]
-fn add_scaled<const N: usize>(a: &Limbs<N>, b: &Limbs<N>, c: u64) -> (Limbs<N>, u64)
+pub(crate) fn add_scaled<const N: usize>(a: &Limbs<N>, b: &Limbs<N>, c: u64) -> (Limbs<N>, u64)
     ensures {
         specs.value result.0 + result.1 * 2 ^ (64 * N) ≡ specs.value a.now + specs.value b.now * c
     }

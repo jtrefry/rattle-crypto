@@ -79,7 +79,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1/4, 2/4, 3/4, 4/4]
+        part: [1/8, 2/8, 3/8, 4/8, 5/8, 6/8, 7/8, 8/8]
     steps:
       - *check-out-rattle-framework-crypto
       - *check-out-rattle
@@ -89,3 +89,52 @@ jobs:
 
       - name: Plant mistakes, and expect the tests to catch them
         run: PART=${{ matrix.part }} scripts/mutate.sh
+
+  # The same questions for this library and for OpenSSL, with other random
+  # inputs each time.
+  compare:
+    runs-on: ubuntu-24.04
+    steps:
+      - *check-out-rattle-framework-crypto
+      - *check-out-rattle
+      - *install-bazelisk
+      - *install-the-prebuilt-compiler
+      - *lay-out-sibling-clones
+
+      - name: Build an OpenSSL that has ML-KEM
+        env:
+          OPENSSL_SHA256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
+          echo "${OPENSSL_SHA256}  openssl-3.5.10.tar.gz" | sha256sum -c
+          tar xzf openssl-3.5.10.tar.gz
+          cd openssl-3.5.10
+          ./Configure linux-x86_64 no-docs no-tests no-apps > /dev/null
+          make -j"$(nproc)" build_libs > /dev/null
+
+      - name: Compare
+        run: |
+          bazel build //tests/compare:answer
+          for round in 1 2 3 4 5; do
+            python3 scripts/compare.py bazel-bin/tests/compare/answer "$RUNNER_TEMP/openssl-3.5.10/libcrypto.so" 100
+          done
+
+  # What works with a secret has to do the same for every secret.
+  timing:
+    runs-on: ubuntu-24.04
+    steps:
+      - *check-out-rattle-framework-crypto
+      - *check-out-rattle
+      - *install-bazelisk
+      - *install-the-prebuilt-compiler
+      - *lay-out-sibling-clones
+
+      - name: Install Valgrind
+        run: sudo apt-get update -q && sudo apt-get install -qy valgrind
+
+      - name: Compare every step
+        run: |
+          bazel build //tests/timing:steps //tests/timing:steps_o3
+          python3 scripts/timing.py bazel-bin/tests/timing/steps
+          python3 scripts/timing.py bazel-bin/tests/timing/steps_o3

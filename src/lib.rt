@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: MIT
 
-//! SHA-256, SHA-384, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, Keccak-256, ECDSA on
-//! secp256k1, ECDSA verification on P-256, and constant-time comparison.
+//! Cryptography for the rattle-framework libraries: hashes (SHA-2, Keccak-256),
+//! HMAC, HKDF and PBKDF2, signatures (ECDSA on P-256, P-384 and secp256k1, and
+//! RSA), key exchange (ML-KEM-768, X25519 and P-256), encryption
+//! (ChaCha20-Poly1305 and AES-GCM), and constant-time comparison.
 //!
-//! Ported from RustCrypto's `sha2`, `hmac`, `pbkdf2`, `keccak`, and `sha3` (MIT
-//! or Apache-2.0; see NOTICE) and tested against NIST CAVP, RFC 4231, and
-//! RFC 7914 vectors, and SHA3-256 and Keccak-256 references. secp256k1
-//! and P-256 are written here from SEC 1, FIPS 186-5, RFC 6979, and Renes,
-//! Costello, and Batina's formulas, and tested against Wycheproof.
+//! Most of it is ported from RustCrypto and libcrux; NOTICE has the versions and
+//! licenses. X25519, the curves and RSA are written here from the standards.
+//! Everything is tested against official values, and the arithmetic for large
+//! numbers, of Poly1305 and of ML-KEM is proved.
 //!
 //! Security notes:
 //!
-//! - The hash and MAC use no table lookups or branches on secret data.
-//! - `ct_eq` and `HmacSha256::verify` read every byte, but Rattle's threat
-//!   model leaves timing out of scope, so constant time is a best effort.
-//! - Secret buffers are wiped when done, also on a best-effort basis: Rattle
-//!   has no volatile writes.
+//! - Nothing branches on a secret, or uses one to pick an address in memory.
+//!   Rattle's threat model leaves timing out of scope, so `scripts/timing.py`
+//!   checks the machine code.
+//! - Secret buffers are wiped when done, on a best-effort basis: Rattle has no
+//!   volatile writes.
 //! - Not audited.
 
 #![dialect(Rust)]

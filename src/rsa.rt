@@ -115,7 +115,9 @@ impl<'a> RsaPublicKey<'a> {
 
     /// The text that was signed: as many bytes as the modulus has. It is `None`
     /// for a signature of another length, or that isn't below the modulus.
-    fn open(&self, signature: &[u8]) -> Option<Vec<u8>> {
+    fn open(&self, signature: &[u8]) -> Option<Vec<u8>>
+        ensures whole { length signature.now ≢ length self.now.modulus.now → result ≡ None }
+    {
         if signature.len() != self.modulus.len() {
             return None;
         }
