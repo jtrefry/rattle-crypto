@@ -8,3 +8,6 @@ local_path_override(
     module_name = "rattle",
     path = "../rattle/rattle",
 )
+
+# Only tests/timing has any C. An app that uses this library doesn't get this.
+bazel_dep(name = "rules_cc", version = "0.2.18", dev_dependency = True)

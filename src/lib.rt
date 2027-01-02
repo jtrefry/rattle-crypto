@@ -1,50 +1,72 @@
 // SPDX-License-Identifier: MIT
 
-//! SHA-256, SHA-384, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, Keccak-256, ECDSA on
-//! secp256k1, ECDSA verification on P-256, and constant-time comparison.
+//! Cryptography for the rattle-framework libraries: hashes (SHA-2, Keccak-256),
+//! HMAC, HKDF and PBKDF2, signatures (ECDSA on P-256, P-384 and secp256k1, and
+//! RSA), key exchange (ML-KEM-768, X25519 and P-256), encryption
+//! (ChaCha20-Poly1305 and AES-GCM), and constant-time comparison.
 //!
-//! Ported from RustCrypto's `sha2`, `hmac`, `pbkdf2`, `keccak`, and `sha3` (MIT
-//! or Apache-2.0; see NOTICE) and tested against NIST CAVP, RFC 4231, and
-//! RFC 7914 vectors, and SHA3-256 and Keccak-256 references. secp256k1
-//! and P-256 are written here from SEC 1, FIPS 186-5, RFC 6979, and Renes,
-//! Costello, and Batina's formulas, and tested against Wycheproof.
+//! Most of it is ported from RustCrypto and libcrux; NOTICE has the versions and
+//! licenses. X25519, the curves and RSA are written here from the standards.
+//! Everything is tested against official values, and the arithmetic for large
+//! numbers, of Poly1305 and of ML-KEM is proved.
 //!
 //! Security notes:
 //!
-//! - The hash and MAC use no table lookups or branches on secret data.
-//! - `ct_eq` and `HmacSha256::verify` read every byte, but Rattle's threat
-//!   model leaves timing out of scope, so constant time is a best effort.
-//! - Secret buffers are wiped when done, also on a best-effort basis: Rattle
-//!   has no volatile writes.
+//! - Nothing branches on a secret, or uses one to pick an address in memory.
+//!   Rattle's threat model leaves timing out of scope, so `scripts/timing.py`
+//!   checks the machine code.
+//! - Secret buffers are wiped when done, on a best-effort basis: Rattle has no
+//!   volatile writes.
 //! - Not audited.
 
 #![dialect(Rust)]
 #![never_panics]
 
+mod aead;
+mod aes;
+mod chacha20;
 mod ct;
+mod ecdsa;
 mod error;
+mod ghash;
+mod hash;
+mod hkdf;
 mod hmac;
 mod keccak;
+mod mlkem;
 mod modular;
+mod nonce;
 mod p256;
+mod p384;
 mod pbkdf2;
+mod poly1305;
+mod rsa;
 mod secp256k1;
 mod sha256;
-mod sha384;
+mod sha512;
+mod weierstrass;
 mod wipe;
+mod x25519;
 
 #[cfg(test)]
 mod test_util;
 #[cfg(test)]
 mod vectors;
 
-pub use ct::ct_eq;
+pub use aead::{AeadKey, NONCE_LEN, TAG_LEN};
+pub use ct::{ct_choose, ct_eq};
+pub use ecdsa::{verify_ecdsa, EcdsaCurve};
 pub use error::Error;
+pub use hash::{Digest, Hash, Hasher};
+pub use hkdf::{hkdf_expand, hkdf_extract, hmac, Hmac};
 pub use hmac::{hmac_sha256, HmacSha256};
 pub use keccak::{keccak256, Keccak256, KECCAK256_LEN};
-pub use p256::verify_p256;
+pub use mlkem::{mlkem768_encapsulate, MlKem768, MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_LEN};
+pub use p256::{verify_p256, P256Key};
 pub use pbkdf2::pbkdf2_sha256;
+pub use rsa::RsaPublicKey;
 pub use secp256k1::{recover_secp256k1, Signature, SigningKey};
 pub use sha256::{sha256, Sha256, BLOCK_LEN, DIGEST_LEN};
-pub use sha384::{sha384, SHA384_LEN};
+pub use sha512::{sha384, sha512, Sha384, Sha512, SHA384_LEN, SHA512_LEN};
 pub use wipe::zeroize;
+pub use x25519::X25519Key;

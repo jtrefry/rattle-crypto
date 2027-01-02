@@ -10,6 +10,7 @@ use std::hint::black_box;
 /// secret. For equal lengths every byte is read, and `black_box` keeps the
 /// optimizer from stopping at the first difference. Rattle's threat model
 /// leaves timing out of scope, so this is a best effort, not a proof.
+#[total]
 pub fn ct_eq(left: &[u8], right: &[u8]) -> bool
     ensures { result ≡ true ↔ left.now ≡ right.now }
 {
@@ -21,6 +22,32 @@ pub fn ct_eq(left: &[u8], right: &[u8]) -> bool
         diff = black_box(diff | (left[index] ^ right[index]));
     }
     black_box(diff) == 0
+}
+
+/// `yes` if `flag` is 1 and `no` if it is 0, without a branch on which it is.
+#[total]
+pub(crate) fn pick(flag: u64, yes: u64, no: u64) -> u64
+    ensures yes { flag ≡ 1 → result ≡ yes }
+    ensures no { flag ≡ 0 → result ≡ no }
+{
+    let mask = black_box(0u64.wrapping_sub(flag));
+    (yes & mask) | (no & !mask)
+}
+
+/// `yes` if `flag` is true, and otherwise `no`, without a branch on which it is.
+///
+/// Every byte of both is read. Like `ct_eq`, this is a best effort.
+#[total]
+pub fn ct_choose<const N: usize>(flag: bool, yes: &[u8; N], no: &[u8; N]) -> [u8; N]
+    ensures yes { flag ≡ true → result ≡ yes.now }
+    ensures no { flag ≡ false → result ≡ no.now }
+{
+    let mask = black_box(0u8.wrapping_sub(flag as u8));
+    let mut out = [0u8; N];
+    for index in 0..N {
+        out[index] = (yes[index] & mask) | (no[index] & !mask);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -35,6 +62,13 @@ mod tests {
         assert!(!ct_eq(b"Secret", b"secret"));
         assert!(!ct_eq(b"secret", b"secre"));
         assert!(!ct_eq(b"", b"x"));
+    }
+
+    #[test]
+    fn chooses_whole_values() {
+        let (yes, no) = (std::array::from_fn::<u8, 40, _>(|i| i as u8), [0xa5u8; 40]);
+        assert_eq!(ct_choose(true, &yes, &no), yes);
+        assert_eq!(ct_choose(false, &yes, &no), no);
     }
 
     #[test]

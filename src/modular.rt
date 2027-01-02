@@ -1,199 +1,282 @@
 // SPDX-License-Identifier: MIT
 
-//! Arithmetic modulo a 256-bit odd number, in Montgomery form.
+//! Arithmetic modulo an odd number of any size, in Montgomery form.
 //!
-//! secp256k1 and P-256 each need two moduli, the field prime and the group
-//! order. All use this one implementation, so there is one carry chain to
-//! review. Numbers are four 64-bit limbs, least significant first. Every
-//! function runs the same instructions for every value: selection is by mask,
-//! and the only loops with data-dependent work are in `pow`, whose exponent is
+//! X25519, P-256, P-384, secp256k1 and RSA each need a modulus or two. All of
+//! them use this one implementation, so there is one carry chain to get right.
+//! Numbers are `N` limbs of 64 bits, least significant first.
+//!
+//! The contracts say which number each result is, and the compiler proves them
+//! for every input and every size. In them, `specs.value` is the number that
+//! limbs stand for. `mul` is the heart of it: its result times `2^(64 * N)` has
+//! the same remainder as the product.
+//!
+//! Every function runs the same instructions for every value. Selection is by
+//! mask, and the only work that depends on data is in `pow`, whose exponent is
 //! public.
 
-/// Four limbs, least significant first.
-pub(crate) type Limbs = [u64; 4];
+use crate::ct::pick;
+
+/// A number, least significant limb first.
+pub(crate) type Limbs<const N: usize> = [u64; N];
 
 /// A modulus and the constants Montgomery multiplication needs.
-pub(crate) struct Modulus {
+pub(crate) struct Modulus<const N: usize> {
     /// The modulus.
-    pub m: Limbs,
-    /// `2^512 mod m`, which moves a number into Montgomery form.
-    pub r2: Limbs,
-    /// `2^256 mod m`: the number one in Montgomery form.
-    pub one: Limbs,
+    pub m: Limbs<N>,
+    /// `2^(128 * N) mod m`, which moves a number into Montgomery form.
+    pub r2: Limbs<N>,
+    /// `2^(64 * N) mod m`: the number one in Montgomery form.
+    pub one: Limbs<N>,
     /// `-m^-1 mod 2^64`.
     pub inv: u64,
+    ghost inverse: { (specs.value m * inv + 1) % 2 ^ 64 ≡ 0 },
 }
 
-pub(crate) const ZERO: Limbs = [0; 4];
-
-/// All ones when `flag` is 1, and zero when it is 0.
-pub(crate) fn mask(flag: u64) -> u64 {
-    std::hint::black_box(0u64.wrapping_sub(flag & 1))
-}
-
-/// `a` when `mask` is all ones, `b` when it is zero.
-pub(crate) fn select(mask: u64, a: &Limbs, b: &Limbs) -> Limbs {
-    let mut out = ZERO;
-    for index in 0..4 {
-        out[index] = (a[index] & mask) | (b[index] & !mask);
+/// `a` if `flag` is 1, and `b` if it is 0.
+#[total]
+pub(crate) fn choose<const N: usize>(flag: u64, a: &Limbs<N>, b: &Limbs<N>) -> Limbs<N>
+    ensures yes { flag ≡ 1 → result ≡ a.now }
+    ensures no { flag ≡ 0 → result ≡ b.now }
+{
+    let mut out = [0; N];
+    for index in 0..N {
+        out[index] = pick(flag, a[index], b[index]);
     }
     out
 }
 
 /// 1 when `a` is zero.
-pub(crate) fn is_zero(a: &Limbs) -> u64 {
-    let any = a[0] | a[1] | a[2] | a[3];
+pub(crate) fn is_zero<const N: usize>(a: &Limbs<N>) -> u64 {
+    let mut any = 0;
+    for limb in a {
+        any |= *limb;
+    }
     ((any | any.wrapping_neg()) >> 63) ^ 1
 }
 
 /// 1 when `a` equals `b`.
-pub(crate) fn is_equal(a: &Limbs, b: &Limbs) -> u64 {
-    is_zero(&[a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]])
+pub(crate) fn is_equal<const N: usize>(a: &Limbs<N>, b: &Limbs<N>) -> u64 {
+    let mut any = 0;
+    for (a, b) in a.iter().zip(b) {
+        any |= *a ^ *b;
+    }
+    ((any | any.wrapping_neg()) >> 63) ^ 1
 }
 
 /// `a - b` and the borrow, 1 when `a < b`.
-pub(crate) fn subtract(a: &Limbs, b: &Limbs) -> (Limbs, u64) {
-    let mut out = ZERO;
-    let mut borrow = 0u64;
-    for index in 0..4 {
-        let (first, under) = a[index].overflowing_sub(b[index]);
-        let (second, again) = first.overflowing_sub(borrow);
-        out[index] = second;
-        borrow = u64::from(under) | u64::from(again);
+#[total]
+pub(crate) fn subtract<const N: usize>(a: &Limbs<N>, b: &Limbs<N>) -> (Limbs<N>, u64)
+    ensures difference { specs.value result.0 + specs.value b.now ≡ specs.value a.now + result.1 * 2 ^ (64 * N) }
+    ensures borrow { result.1 ≤ 1 }
+{
+    let mut out = [0; N];
+    let mut borrow = false;
+    for index in 0..N {
+        let (limb, next) = a[index].borrowing_sub(b[index], borrow);
+        out[index] = limb;
+        borrow = next;
     }
-    (out, borrow)
+    (out, borrow as u64)
 }
 
-/// Read 32 big-endian bytes.
-pub(crate) fn from_bytes(bytes: &[u8; 32]) -> Limbs {
-    let mut out = ZERO;
-    for index in 0..4 {
-        let mut word = [0u8; 8];
-        word.copy_from_slice(&bytes[24 - index * 8..32 - index * 8]);
-        out[index] = u64::from_be_bytes(word);
+/// `a + b * c`, and the limb that does not fit.
+#[total]
+pub(crate) fn add_scaled<const N: usize>(a: &Limbs<N>, b: &Limbs<N>, c: u64) -> (Limbs<N>, u64)
+    ensures {
+        specs.value result.0 + result.1 * 2 ^ (64 * N) ≡ specs.value a.now + specs.value b.now * c
+    }
+{
+    let mut out = [0; N];
+    let mut carry = 0;
+    for index in 0..N {
+        let (limb, next) = b[index].carrying_mul_add(c, carry, a[index]);
+        out[index] = limb;
+        carry = next;
+    }
+    (out, carry)
+}
+
+/// The limbs moved down by one place, with `top` above them.
+#[total]
+fn shift_down<const N: usize>(a: &Limbs<N>, top: u64) -> Limbs<N>
+    ensures { N ≢ 0 → specs.value result * 2 ^ 64 + specs.first a.now ≡ specs.value a.now + top * 2 ^ (64 * N) }
+{
+    let mut out = [0; N];
+    for index in 0..N {
+        let above = index + 1;
+        out[index] = if above < N { a[above] } else { top };
     }
     out
 }
 
-/// Write 32 big-endian bytes.
-pub(crate) fn to_bytes(limbs: &Limbs) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for index in 0..4 {
-        out[24 - index * 8..32 - index * 8].copy_from_slice(&limbs[index].to_be_bytes());
+/// The lowest limb.
+#[total]
+fn first<const N: usize>(a: &Limbs<N>) -> u64
+    ensures { result ≡ specs.first a.now }
+{
+    match a.first() {
+        Some(limb) => *limb,
+        None => 0,
+    }
+}
+
+/// Read big-endian bytes, of which there are at most `8 * N`. Any above that are
+/// left out.
+pub(crate) fn from_bytes<const N: usize>(bytes: &[u8]) -> Limbs<N> {
+    let mut out = [0; N];
+    for (limb, chunk) in out.iter_mut().zip(bytes.rchunks(8)) {
+        for byte in chunk {
+            *limb = (*limb << 8) | u64::from(*byte);
+        }
     }
     out
 }
 
-fn low(value: u128) -> u64 {
-    (value & 0xffff_ffff_ffff_ffff) as u64
+/// Write big-endian bytes. Limbs that `out` has no room for are left out.
+pub(crate) fn write_bytes<const N: usize>(limbs: &Limbs<N>, out: &mut [u8]) {
+    for (chunk, limb) in out.rchunks_mut(8).zip(limbs) {
+        for (slot, byte) in chunk.iter_mut().rev().zip(limb.to_le_bytes()) {
+            *slot = byte;
+        }
+    }
 }
 
-fn high(value: u128) -> u64 {
-    (value >> 64) as u64
+/// A number below `2^64`.
+pub(crate) fn small<const N: usize>(value: u64) -> Limbs<N> {
+    let mut out = [0; N];
+    if let Some(limb) = out.first_mut() {
+        *limb = value;
+    }
+    out
 }
 
-/// `a * b + c + d`, which always fits in 128 bits.
-fn mul_add(a: u64, b: u64, c: u64, d: u64) -> u128 {
-    u128::from(a)
-        .wrapping_mul(u128::from(b))
-        .wrapping_add(u128::from(c))
-        .wrapping_add(u128::from(d))
-}
-
-impl Modulus {
-    /// Bring `extra * 2^256 + a`, which is below `2 * m`, under `m`.
-    pub fn reduce(&self, a: &Limbs, extra: u64) -> Limbs {
+impl<const N: usize> Modulus<N> {
+    /// Bring `extra * 2^(64 * N) + a`, which is below `2 * m`, under `m`.
+    #[total]
+    pub fn reduce(&self, a: &Limbs<N>, extra: u64) -> Limbs<N>
+        ensures small {
+            specs.value a.now + extra * 2 ^ (64 * N) < 2 * specs.value self.now.m
+                → specs.value result < specs.value self.now.m
+        }
+        ensures same {
+            specs.value a.now + extra * 2 ^ (64 * N) < 2 * specs.value self.now.m
+                → specs.value result ≡ (specs.value a.now + extra * 2 ^ (64 * N)) % specs.value self.now.m
+        }
+    {
         let (less, borrow) = subtract(a, &self.m);
         // Keep `a` only when it was already below `m`.
-        select(mask(borrow & (extra ^ 1)), a, &less)
+        choose(borrow & (extra ^ 1) & 1, a, &less)
     }
 
-    pub fn add(&self, a: &Limbs, b: &Limbs) -> Limbs {
-        let mut out = ZERO;
-        let mut carry = 0u64;
-        for index in 0..4 {
-            let sum = mul_add(1, a[index], b[index], carry);
-            out[index] = low(sum);
-            carry = high(sum);
+    #[total]
+    pub fn add(&self, a: &Limbs<N>, b: &Limbs<N>) -> Limbs<N>
+        ensures {
+            specs.value a.now < specs.value self.now.m → specs.value b.now < specs.value self.now.m
+                → specs.value result ≡ (specs.value a.now + specs.value b.now) % specs.value self.now.m
         }
-        self.reduce(&out, carry)
+    {
+        let (sum, carry) = add_scaled(a, b, 1);
+        self.reduce(&sum, carry)
     }
 
-    pub fn sub(&self, a: &Limbs, b: &Limbs) -> Limbs {
-        let (mut out, borrow) = subtract(a, b);
-        let back = mask(borrow);
-        let mut carry = 0u64;
-        for index in 0..4 {
-            let sum = mul_add(1, out[index], self.m[index] & back, carry);
-            out[index] = low(sum);
-            carry = high(sum);
+    #[total]
+    pub fn sub(&self, a: &Limbs<N>, b: &Limbs<N>) -> Limbs<N>
+        ensures {
+            specs.value a.now < specs.value self.now.m → specs.value b.now < specs.value self.now.m
+                → specs.value result
+                    ≡ (specs.value a.now + specs.value self.now.m - specs.value b.now) % specs.value self.now.m
         }
-        out
+    {
+        let (less, borrow) = subtract(a, b);
+        let (back, _) = add_scaled(&less, &self.m, borrow);
+        back
     }
 
-    pub fn neg(&self, a: &Limbs) -> Limbs {
-        self.sub(&ZERO, a)
+    pub fn neg(&self, a: &Limbs<N>) -> Limbs<N> {
+        self.sub(&[0; N], a)
     }
 
-    /// Montgomery product `a * b / 2^256 mod m`, the CIOS method.
-    pub fn mul(&self, a: &Limbs, b: &Limbs) -> Limbs {
-        let mut t = [0u64; 6];
-        for i in 0..4 {
-            let mut carry = 0u64;
-            for j in 0..4 {
-                let sum = mul_add(a[j], b[i], t[j], carry);
-                t[j] = low(sum);
-                carry = high(sum);
-            }
-            let sum = mul_add(1, t[4], carry, 0);
-            t[4] = low(sum);
-            t[5] = high(sum);
-
-            let q = t[0].wrapping_mul(self.inv);
-            let mut carry = high(mul_add(q, self.m[0], t[0], 0));
-            for j in 1..4 {
-                let sum = mul_add(q, self.m[j], t[j], carry);
-                t[j - 1] = low(sum);
-                carry = high(sum);
-            }
-            let sum = mul_add(1, t[4], carry, 0);
-            t[3] = low(sum);
-            t[4] = t[5].wrapping_add(high(sum));
+    /// Montgomery product: `a * b / 2^(64 * N) mod m`.
+    #[total]
+    pub fn mul(&self, a: &Limbs<N>, b: &Limbs<N>) -> Limbs<N>
+        ensures small {
+            specs.value a.now < specs.value self.now.m → specs.value result < specs.value self.now.m
         }
-        self.reduce(&[t[0], t[1], t[2], t[3]], t[4])
+        ensures product {
+            specs.value a.now < specs.value self.now.m
+                → specs.value result * 2 ^ (64 * N) % specs.value self.now.m
+                    ≡ specs.value a.now * specs.value b.now % specs.value self.now.m
+        }
+    {
+        let mut sum = [0; N];
+        let mut top = 0;
+        for index in 0..N {
+            (sum, top) = self.step(&sum, top, a, b[index]);
+        }
+        self.reduce(&sum, top)
+    }
+
+    /// Add `a * b` to `sum + top * 2^(64 * N)`, then as many times `m` as make
+    /// the lowest limb zero, and leave out that limb.
+    #[total]
+    fn step(&self, sum: &Limbs<N>, top: u64, a: &Limbs<N>, b: u64) -> (Limbs<N>, u64)
+        ensures {
+            N ≢ 0 → specs.value a.now < specs.value self.now.m
+                → specs.value sum.now + top * 2 ^ (64 * N) < 2 * specs.value self.now.m
+                → specs.Stepped (specs.value self.now.m) (specs.value sum.now + top * 2 ^ (64 * N) + specs.value a.now * b)
+                    (specs.value result.0 + result.1 * 2 ^ (64 * N))
+        }
+    {
+        let (sum, high) = add_scaled(sum, a, b);
+        let (top, over) = top.carrying_add(high, false);
+        let times = first(&sum).wrapping_mul(self.inv);
+        let (sum, high) = add_scaled(&sum, &self.m, times);
+        let (top, more) = top.carrying_add(high, false);
+        (shift_down(&sum, top), over as u64 + more as u64)
     }
 
     /// Into Montgomery form. `a` must be below `m`.
-    pub fn enter(&self, a: &Limbs) -> Limbs {
+    pub fn enter(&self, a: &Limbs<N>) -> Limbs<N> {
         self.mul(a, &self.r2)
     }
 
     /// Out of Montgomery form.
-    pub fn leave(&self, a: &Limbs) -> Limbs {
-        self.mul(a, &[1, 0, 0, 0])
+    pub fn leave(&self, a: &Limbs<N>) -> Limbs<N> {
+        self.mul(a, &small(1))
     }
 
     /// `a` to a public power.
-    pub fn pow(&self, a: &Limbs, exponent: &Limbs) -> Limbs {
+    pub fn pow(&self, a: &Limbs<N>, exponent: &[u64]) -> Limbs<N> {
         let mut out = self.one;
-        for index in (0..256usize).rev() {
-            out = self.mul(&out, &out);
-            if bit(exponent, index) == 1 {
-                out = self.mul(&out, a);
+        let mut started = false;
+        for limb in exponent.iter().rev() {
+            for place in (0..64u32).rev() {
+                // There is nothing to square before the first bit that is set.
+                if started {
+                    out = self.mul(&out, &out);
+                }
+                if (*limb >> (place % 64)) & 1 == 1 {
+                    out = self.mul(&out, a);
+                    started = true;
+                }
             }
         }
         out
     }
 
     /// `1 / a` by Fermat's little theorem, for a prime `m`. Zero gives zero.
-    pub fn invert(&self, a: &Limbs) -> Limbs {
-        let (exponent, _) = subtract(&self.m, &[2, 0, 0, 0]);
+    pub fn invert(&self, a: &Limbs<N>) -> Limbs<N> {
+        let (exponent, _) = subtract(&self.m, &small(2));
         self.pow(a, &exponent)
     }
 }
 
-/// Bit `index` of a 256-bit number, as 0 or 1. Which bit is public, and the
-/// time taken does not depend on its value.
-pub(crate) fn bit(limbs: &Limbs, index: usize) -> u64 {
-    (limbs[(index / 64) % 4] >> (index % 64)) & 1
+/// Bit `index` of a number, as 0 or 1. Which bit is public, and the time taken
+/// does not depend on its value.
+pub(crate) fn bit<const N: usize>(limbs: &Limbs<N>, index: usize) -> u64 {
+    match limbs.get(index / 64) {
+        Some(limb) => (*limb >> (index % 64)) & 1,
+        None => 0,
+    }
 }

@@ -1,0 +1,69 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Choosing {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+use Rattle.crypto.crate.needs {𝓁} as needs
+from Rattle.crypto.crate.proofs.Words use ended, one_more
+from RattleLanguage.Target use address_space
+from native.Bits use bit_and-two-pow-sub-one, bit_and-zero, bit_or-zero, zero-bit_or
+from native.List use length, length-set
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.Path use ◌∙◌, ◌≡◌
+
+-- A mask of ones keeps a word, and a mask of zeros clears it.
+all_ones : (w a : ℕ) → a < 2 ^ w → bit_and a (2 ^ w - 1) ≡ a
+all_ones w a small = bit_and-two-pow-sub-one w a ∙ mod-eq_of_lt small
+
+first : (a b : ℕ) → a < 2 ^ 64 → bit_or (bit_and a 18446744073709551615) (bit_and b 0) ≡ a
+first a b small = rw (all_ones 64 a small, bit_and-zero b) (bit_or-zero a)
+
+second : (a b : ℕ) → b < 2 ^ 64 → bit_or (bit_and a 0) (bit_and b 18446744073709551615) ≡ b
+second a b small = rw (all_ones 64 b small, bit_and-zero a) (zero-bit_or b)
+
+pub ct-pick-returns-clause-yes : needs.ct-pick-returns-clause-yes-goal
+ct-pick-returns-clause-yes k one = grind (first k.args.yes k.args.no k.ranges.yes)
+
+pub ct-pick-returns-clause-no : needs.ct-pick-returns-clause-no-goal
+ct-pick-returns-clause-no k none = grind (second k.args.yes k.args.no k.ranges.no)
+
+byte_first : (a b : ℕ) → a < 2 ^ 8 → bit_or (bit_and a 255) (bit_and b 0) ≡ a
+byte_first a b small = rw (all_ones 8 a small, bit_and-zero b) (bit_or-zero a)
+
+byte_second : (a b : ℕ) → b < 2 ^ 8 → bit_or (bit_and a 0) (bit_and b 255) ≡ b
+byte_second a b small = rw (all_ones 8 b small, bit_and-zero a) (zero-bit_or b)
+
+-- What the loop writes, for each flag. `mask` is 255 or 0.
+written : (flag : Bool) (mask x y : ℕ) → x < 2 ^ 8 → y < 2 ^ 8
+    → mask ≡ (0 + 2 ^ 8 - cond flag 1 0) % 2 ^ 8
+    → (flag ≡ true → bit_or (bit_and x mask) (bit_and y (255 - mask)) ≡ x)
+      × (flag ≡ false → bit_or (bit_and x mask) (bit_and y (255 - mask)) ≡ y)
+written true mask x y small_x small_y is = (λ _. rw is (byte_first x y small_x), λ e. absurd (cc only e))
+written false mask x y small_x small_y is = (λ e. absurd (cc only e), λ _. rw is (byte_second x y small_y))
+
+pub ct-ct_choose-loop-index-preserved : needs.ct-ct_choose-loop-index-preserved-goal
+ct-ct_choose-loop-index-preserved generics k =
+    let out = k.loop-index.out in
+    let at = k.loop-index.index in
+    let (len, on, off) = k.loop-index.invariant in
+    let inside : at < length out = omega only (len, k.loop-index-test.is) in
+    let counted : (at + 1) % address_space k.target ≡ at + 1 =
+      mod-eq_of_lt (omega only (k.loop-index-test.is, k.ranges.generics-N)) in
+    let (when_on, when_off) = written k.args.flag k.black_box-mask.result k.element-yes.value k.element-no.value
+      k.ranges-yes.value k.ranges-no.value (k.black_box-mask.ensures.value ∙ k.wrapping_sub.ensures.value) in
+    (length-set out at _ ∙ len,
+      λ e. rw (counted, when_on e) (one_more out k.args.yes.now at inside k.element-yes.is (on e)),
+      λ e. rw (counted, when_off e) (one_more out k.args.no.now at inside k.element-no.is (off e)))
+
+pub ct-ct_choose-returns-clause-yes : needs.ct-ct_choose-returns-clause-yes-goal
+ct-ct_choose-returns-clause-yes generics k e =
+    let (len, on, _) = k.loop-index.invariant in
+    ended k.loop-index.out k.args.yes.now k.loop-index.index
+      (omega only (len, k.loop-index-test.is)) (omega only (k.ranges.yes-length, k.loop-index-test.is)) (on e)
+
+pub ct-ct_choose-returns-clause-no : needs.ct-ct_choose-returns-clause-no-goal
+ct-ct_choose-returns-clause-no generics k e =
+    let (len, _, off) = k.loop-index.invariant in
+    ended k.loop-index.out k.args.no.now k.loop-index.index
+      (omega only (len, k.loop-index-test.is)) (omega only (k.ranges.no-length, k.loop-index-test.is)) (off e)

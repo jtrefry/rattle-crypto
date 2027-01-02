@@ -9,7 +9,10 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use crypto::{ct_eq, hmac_sha256, keccak256, pbkdf2_sha256, recover_secp256k1, sha256, sha384, verify_p256, SigningKey};
+use crypto::{
+    ct_eq, hmac_sha256, keccak256, mlkem768_encapsulate, pbkdf2_sha256, recover_secp256k1, sha256, sha384, verify_p256,
+    AeadKey, MlKem768, P256Key, SigningKey, X25519Key,
+};
 
 const ROUNDS: u32 = 7;
 
@@ -48,6 +51,28 @@ fn main() {
     measure("ct_eq", 1_000, size, || {
         black_box(ct_eq(black_box(&data), black_box(&data)));
     });
+    for (name, key) in [
+        ("aes_128_gcm", AeadKey::aes_128_gcm(&[1; 16])),
+        ("aes_256_gcm", AeadKey::aes_256_gcm(&[1; 32])),
+        ("chacha20_poly1305", AeadKey::chacha20_poly1305(&[1; 32])),
+    ] {
+        measure(name, 1_000, size, || {
+            let mut sealed = [7u8; 4096];
+            black_box(key.seal(&[2; 12], b"extra", black_box(&mut sealed)));
+        });
+    }
+    measure("mlkem768_new", 100, 32, || {
+        black_box(MlKem768::new(black_box(&[5; 64])).public()[0]);
+    });
+    let key = MlKem768::new(&[5; 64]);
+    if let Some((ciphertext, _)) = mlkem768_encapsulate(key.public(), &[6; 32]) {
+        measure("mlkem768_encapsulate", 100, 32, || {
+            black_box(mlkem768_encapsulate(key.public(), black_box(&[6; 32])).is_some());
+        });
+        measure("mlkem768_open", 100, 32, || {
+            black_box(key.open(black_box(&ciphertext)));
+        });
+    }
     measure("pbkdf2_sha256_1000_rounds", 10, 32, || {
         let mut out = [0u8; 32];
         black_box(pbkdf2_sha256(b"password", b"salt", 1_000, &mut out).is_ok());
@@ -62,6 +87,21 @@ fn main() {
         let signed = key.sign(&hash);
         measure("recover_secp256k1", 10, 64, || {
             black_box(recover_secp256k1(black_box(&hash), &signed.bytes, signed.odd));
+        });
+    }
+    measure("x25519_new", 100, 32, || {
+        black_box(X25519Key::new(black_box(&[5; 32])).public()[0]);
+    });
+    let (key, other) = (X25519Key::new(&[5; 32]), X25519Key::new(&[6; 32]));
+    measure("x25519_agree", 100, 32, || {
+        black_box(key.agree(black_box(other.public())));
+    });
+    if let Some(key) = P256Key::new(&[5; 32]) {
+        measure("p256_agree", 10, 32, || {
+            black_box(key.agree(black_box(key.public())));
+        });
+        measure("p256_sign", 10, 32, || {
+            black_box(key.sign(black_box(b"a message")));
         });
     }
     // The generator of P-256 is a valid public key.

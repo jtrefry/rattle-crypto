@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT
+
+//! The numbers of the curve P-384 (SP 800-186). Certificates are signed with it.
+
+use crate::modular::Modulus;
+use crate::weierstrass::{Curve, Point};
+
+pub(crate) const P384: Curve<6> = Curve {
+    // 2^384 - 2^128 - 2^96 + 2^32 - 1
+    field: Modulus {
+        m: [
+            0x00000000ffffffff, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff, 0xffffffffffffffff,
+            0xffffffffffffffff,
+        ],
+        r2: [0xfffffffe00000001, 0x0000000200000000, 0xfffffffe00000000, 0x0000000200000000, 1, 0],
+        one: [0xffffffff00000001, 0x00000000ffffffff, 1, 0, 0, 0],
+        inv: 0x0000000100000001,
+    },
+    order: Modulus {
+        m: [
+            0xecec196accc52973, 0x581a0db248b0a77a, 0xc7634d81f4372ddf, 0xffffffffffffffff, 0xffffffffffffffff,
+            0xffffffffffffffff,
+        ],
+        r2: [
+            0x2d319b2419b409a9, 0xff3d81e5df1aa419, 0xbc3e483afcb82947, 0xd40d49174aab1cc5, 0x3fb05b7a28266895,
+            0x0c84ee012b39bf21,
+        ],
+        one: [0x1313e695333ad68d, 0xa7e5f24db74f5885, 0x389cb27e0bc8d220, 0, 0, 0],
+        inv: 0x6ed46089e88fdc45,
+    },
+    b: [
+        0x081188719d412dcc, 0xf729add87a4c32ec, 0x77f2209b1920022e, 0xe3374bee94938ae2, 0xb62b21f41f022094,
+        0xcd08114b604fbff9,
+    ],
+    generator: Point {
+        x: [
+            0x3dd0756649c0b528, 0x20e378e2a0d6ce38, 0x879c3afc541b4d6e, 0x6454868459a30eff, 0x812ff723614ede2b,
+            0x4d3aadc2299e1513,
+        ],
+        y: [
+            0x23043dad4b03a4fe, 0xa1bfa8bf7bb4a9ac, 0x8bade7562e83b050, 0xc6c3521968f4ffd9, 0xdd8002263969a840,
+            0x2b78abc25a15c5e9,
+        ],
+        z: [0xffffffff00000001, 0x00000000ffffffff, 1, 0, 0, 0],
+    },
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weierstrass::tests::check_curve;
+
+    #[test]
+    fn the_curve_and_its_points() {
+        check_curve(
+            &P384,
+            &[
+                0x2a85c8edd3ec2aef, 0xc656398d8a2ed19d, 0x0314088f5013875a, 0x181d9c6efe814112, 0x988e056be3f82d19,
+                0xb3312fa7e23ee7e4,
+            ],
+            &[
+                0x3a545e3872760ab7, 0x5502f25dbf55296c, 0x59f741e082542a38, 0x6e1d3b628ba79b98, 0x8eb1c71ef320ad74,
+                0xaa87ca22be8b0537,
+            ],
+            &[
+                0x7a431d7c90ea0e5f, 0x0a60b1ce1d7e819d, 0xe9da3113b5f0b8c0, 0xf8f41dbd289a147c, 0x5d9e98bf9292dc29,
+                0x3617de4a96262c6f,
+            ],
+            &[
+                0x0000000040000000, 0xbfffffffc0000000, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
+                0x3fffffffffffffff,
+            ],
+            &[
+                0xa81fdabee6ab5c78, 0x7f0a104c89704773, 0x257315969ef01ba2, 0x86388ad5240719a5, 0xf3aef6338719b2c4,
+                0x2261b2bf605c22f2,
+            ],
+        );
+    }
+}

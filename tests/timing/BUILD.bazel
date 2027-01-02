@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: MIT
+
+load("@rattle//bazel:rules.bzl", "rattle_exports", "rattle_join", "rattle_library")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
+# What scripts/timing.py runs. Nothing else uses it, so it goes unproved.
+rattle_library(
+    name = "parts",
+    cc_deps = [],
+    proofs = [],
+    proved = False,
+    root = "steps.rt",
+    specs = [],
+    srcs = ["steps.rt"],
+    deps = [
+        "//:crypto",
+        "@rattle//library/std",
+    ],
+)
+
+# Apps are built with either of these, and the optimizer does more in the second.
+[
+    [
+        rattle_exports(
+            name = name + "_exports",
+            crate = ":parts",
+        ),
+        cc_binary(
+            name = name + "_image",
+            srcs = ["main.c"],
+            # So that the address of a function is the one in the file.
+            linkopts = ["-no-pie"],
+            tags = ["manual"],
+            deps = [":" + name + "_exports"],
+        ),
+        rattle_join(
+            name = name,
+            crate = ":parts",
+            image = ":" + name + "_image",
+            o3 = o3,
+            whole_program = o3,
+        ),
+    ]
+    for name, o3 in [
+        ("steps", False),
+        ("steps_o3", True),
+    ]
+]

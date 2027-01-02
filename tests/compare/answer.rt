@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT
+
+//! Answers questions about the library for `scripts/compare.py`: one on each
+//! line, with a name and fields in hex, where "-" is an empty one.
+
+#![dialect(Rust)]
+
+use std::io::{BufRead, Write};
+
+use crypto::{
+    hkdf_expand, hkdf_extract, hmac, keccak256, mlkem768_encapsulate, verify_ecdsa, AeadKey, EcdsaCurve, Hash, MlKem768,
+    P256Key, RsaPublicKey, X25519Key,
+};
+
+fn from_hex(text: &str) -> Vec<u8> {
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        _ => panic!("bad hex digit"),
+    };
+    text.as_bytes().chunks(2).map(|pair| (digit(pair[0]) << 4) | digit(pair[1])).collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn array<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    out.copy_from_slice(bytes);
+    out
+}
+
+fn hash_of(byte: u8) -> Hash {
+    match byte {
+        0 => Hash::Sha256,
+        1 => Hash::Sha384,
+        _ => Hash::Sha512,
+    }
+}
+
+fn aead(kind: u8, key: &[u8]) -> AeadKey {
+    match kind {
+        0 => AeadKey::aes_128_gcm(&array(key)),
+        1 => AeadKey::aes_256_gcm(&array(key)),
+        _ => AeadKey::chacha20_poly1305(&array(key)),
+    }
+}
+
+fn or_none(found: Option<String>) -> String {
+    found.unwrap_or_else(|| "none".to_string())
+}
+
+fn answer(name: &str, f: &[Vec<u8>]) -> String {
+    match name {
+        "hash" => hex(hash_of(f[0][0]).digest(&f[1]).as_slice()),
+        "keccak" => hex(&keccak256(&f[0])),
+        "hmac" => hex(hmac(hash_of(f[0][0]), &f[1], &f[2]).as_slice()),
+        "hkdf" => {
+            let hash = hash_of(f[0][0]);
+            let mut out = vec![0u8; f[4].len()];
+            hkdf_expand(hash, hkdf_extract(hash, &f[1], &f[2]).as_slice(), &[&f[3]], &mut out);
+            hex(&out)
+        }
+        "seal" => {
+            let mut data = f[4].clone();
+            let tag = aead(f[0][0], &f[1]).seal(&array(&f[2]), &f[3], &mut data).expect("too long");
+            hex(&data) + &hex(&tag)
+        }
+        "open" => {
+            let mut data = f[4].clone();
+            let opened = aead(f[0][0], &f[1]).open(&array(&f[2]), &f[3], &mut data, &array(&f[5]));
+            if opened { format!("ok{}", hex(&data)) } else { "none".to_string() }
+        }
+        "x25519" => {
+            let key = X25519Key::new(&array(&f[0]));
+            hex(key.public()) + &or_none(key.agree(&array(&f[1])).map(|shared| hex(&shared)))
+        }
+        "p256" => or_none(P256Key::new(&array(&f[0])).map(|key| {
+            hex(key.public()) + &or_none(key.agree(&f[1]).map(|shared| hex(&shared)))
+        })),
+        "sign" => or_none(P256Key::new(&array(&f[0])).map(|key| hex(&key.sign(&f[1])))),
+        "ecdsa" => {
+            let curve = if f[0][0] == 0 { EcdsaCurve::P256 } else { EcdsaCurve::P384 };
+            verify_ecdsa(curve, hash_of(f[1][0]), &f[2], &f[3], &f[4]).to_string()
+        }
+        "rsa" => or_none(RsaPublicKey::new(&f[2], &f[3]).map(|key| {
+            let hash = hash_of(f[1][0]);
+            if f[0][0] == 0 { key.verify_pkcs1(hash, &f[4], &f[5]) } else { key.verify_pss(hash, &f[4], &f[5]) }.to_string()
+        })),
+        "mlkem_public" => hex(MlKem768::new(&array(&f[0])).public()),
+        "mlkem_encapsulate" => or_none(
+            mlkem768_encapsulate(&array(&f[0]), &array(&f[1])).map(|(ciphertext, secret)| hex(&ciphertext) + &hex(&secret)),
+        ),
+        "mlkem_open" => hex(&MlKem768::new(&array(&f[0])).open(&array(&f[1]))),
+        _ => panic!("no such question"),
+    }
+}
+
+fn main() {
+    let mut out = std::io::stdout().lock();
+    for line in std::io::stdin().lock().lines() {
+        let line = line.expect("stdin");
+        let mut fields = line.split(' ');
+        let name = fields.next().expect("a name");
+        let fields: Vec<Vec<u8>> = fields.map(|field| if field == "-" { Vec::new() } else { from_hex(field) }).collect();
+        writeln!(out, "{}", answer(name, &fields)).expect("stdout");
+    }
+}

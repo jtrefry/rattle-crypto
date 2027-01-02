@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The Rattle side of scripts/compare.py. It panics on a question it can't read,
+# and nothing else uses it, so it goes unproved.
+rattle_binary(
+    name = "answer",
+    o3 = True,
+    proved = False,
+    proofs = [],
+    root = "answer.rt",
+    specs = [],
+    srcs = ["answer.rt"],
+    deps = [
+        "//:crypto",
+        "@rattle//library/std",
+    ],
+)

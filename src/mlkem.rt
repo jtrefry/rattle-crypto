@@ -1,0 +1,739 @@
+// Portions copyright Cryspen Sarl (libcrux-ml-kem 0.0.13), changed as said below.
+// SPDX-License-Identifier: MIT AND Apache-2.0
+
+//! ML-KEM-768 (FIPS 203), the key exchange that a quantum computer can't break.
+//!
+//! One side makes a pair of keys and sends the public one. The other side uses
+//! that to make a secret and a ciphertext that holds it, and sends the
+//! ciphertext back. The first side opens it with its private key, and both have
+//! the same secret.
+//!
+//! The steps and their names are those of libcrux and of the standard. What
+//! differs is how numbers are kept. libcrux uses signed numbers that are only
+//! partly reduced, which is faster. Here every number is the one that the
+//! standard means, from 0 to 3328, and each operation has a contract that says
+//! so. The compiler proves it for every input, so there is no bound to keep
+//! track of.
+//!
+//! Nothing here divides, branches or picks a memory address by a secret. Only
+//! the matrix is sampled with branches, and that comes from a public seed.
+
+use std::hint::black_box;
+
+use crate::ct::{ct_choose, ct_eq};
+use crate::keccak::{sha3_256, sha3_512, shake128, shake256};
+use crate::wipe::wipe_bytes;
+
+/// The modulus. Every coefficient is below it.
+const Q: u16 = 3329;
+/// Coefficients in a polynomial.
+const N: usize = 256;
+/// Polynomials in a vector: the "3" that makes this ML-KEM-768.
+const K: usize = 3;
+
+/// Bytes of a public key, which the standard calls an encapsulation key.
+pub const MLKEM768_PUBLIC_LEN: usize = 1184;
+/// Bytes of a ciphertext.
+pub const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
+
+/// Bytes of one polynomial with 12 bits for each coefficient.
+const WIDE_POLY: usize = 384;
+/// Bytes of one polynomial with 10 bits for each coefficient.
+const TEN_BIT_POLY: usize = 320;
+
+/// The powers of 17 that the transform uses, in the order that it uses them:
+/// 17 to the power of `i` with its 7 bits reversed. FIPS 203, appendix A.
+const ZETAS: [u16; 128] = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+    296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+    289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+    2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+    17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+    1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+    2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+];
+
+/// 17 to the power of `2 * reversed(i) + 1`, for products of transforms.
+const GAMMAS: [u16; 128] = [
+    17, 3312, 2761, 568, 583, 2746, 2649, 680, 1637, 1692, 723, 2606, 2288, 1041, 1100, 2229,
+    1409, 1920, 2662, 667, 3281, 48, 233, 3096, 756, 2573, 2156, 1173, 3015, 314, 3050, 279,
+    1703, 1626, 1651, 1678, 2789, 540, 1789, 1540, 1847, 1482, 952, 2377, 1461, 1868, 2687, 642,
+    939, 2390, 2308, 1021, 2437, 892, 2388, 941, 733, 2596, 2337, 992, 268, 3061, 641, 2688,
+    1584, 1745, 2298, 1031, 2037, 1292, 3220, 109, 375, 2954, 2549, 780, 2090, 1239, 1645, 1684,
+    1063, 2266, 319, 3010, 2773, 556, 757, 2572, 2099, 1230, 561, 2768, 2466, 863, 2594, 735,
+    2804, 525, 1092, 2237, 403, 2926, 1026, 2303, 1143, 2186, 2150, 1179, 2775, 554, 886, 2443,
+    1722, 1607, 1212, 2117, 1874, 1455, 1029, 2300, 2110, 1219, 2935, 394, 885, 2444, 2154, 1175,
+];
+
+// ---- One coefficient ----
+
+/// `a` modulo 3329, with a multiplication in place of a division. A processor's
+/// division can take longer for some numbers than for others.
+#[total]
+fn reduce(a: u32) -> u16
+    ensures { result ≡ a % 3329 }
+{
+    // 1290167 is 2^32 / 3329, rounded down. So `quotient` is exact or one too small.
+    let quotient = ((u64::from(a) * 1_290_167) >> 32) as u32;
+    let rest = a.wrapping_sub(quotient.wrapping_mul(3329));
+    // `less` wraps around to a number with its top bit set if `rest` is below 3329.
+    let less = rest.wrapping_sub(3329);
+    less.wrapping_add((less >> 31).wrapping_mul(3329)) as u16
+}
+
+#[total]
+fn add(a: u16, b: u16) -> u16
+    ensures { result ≡ (a + b) % 3329 }
+{
+    reduce(u32::from(a) + u32::from(b))
+}
+
+/// `a - b`. 66580 is 20 times 3329, so that the difference can't be negative.
+#[total]
+fn sub(a: u16, b: u16) -> u16
+    ensures { result ≡ (a + 66580 - b) % 3329 }
+{
+    reduce(u32::from(a) + 66580 - u32::from(b))
+}
+
+#[total]
+fn mul(a: u16, b: u16) -> u16
+    ensures { result ≡ (a * b) % 3329 }
+{
+    reduce(u32::from(a) * u32::from(b))
+}
+
+/// `a * 2^10 / 3329`, rounded to the nearest whole number, modulo 2^10.
+#[total]
+fn compress_10(a: u16) -> u16
+    requires { a < 3329 }
+    ensures { result ≡ (a * 1024 + 1664) / 3329 % 1024 }
+{
+    (rounded_quotient(u32::from(a) * 1024 + 1664) % 1024) as u16
+}
+
+/// `a * 2^4 / 3329`, rounded to the nearest whole number, modulo 2^4.
+#[total]
+fn compress_4(a: u16) -> u8
+    requires { a < 3329 }
+    ensures { result ≡ (a * 16 + 1664) / 3329 % 16 }
+{
+    (rounded_quotient(u32::from(a) * 16 + 1664) % 16) as u8
+}
+
+/// 1 if `a` is nearer to half of 3329 than to 0, and otherwise 0.
+#[total]
+fn compress_1(a: u16) -> u8
+    requires { a < 3329 }
+    ensures { result ≡ (a * 2 + 1664) / 3329 % 2 }
+{
+    (rounded_quotient(u32::from(a) * 2 + 1664) % 2) as u8
+}
+
+/// `a / 3329`, rounded down, for what the three functions above need.
+/// 10321340 is 2^35 / 3329, rounded up.
+#[total]
+fn rounded_quotient(a: u32) -> u32
+    requires { a < 3410000 }
+    ensures { result ≡ a / 3329 }
+{
+    ((u64::from(a) * 10_321_340) >> 35) as u32
+}
+
+/// `a * 3329 / 2^bits`, rounded to the nearest whole number.
+fn decompress_10(a: u16) -> u16 {
+    (((u32::from(a & 1023) * 3329) + 512) >> 10) as u16
+}
+
+fn decompress_4(a: u8) -> u16 {
+    (((u32::from(a & 15) * 3329) + 8) >> 4) as u16
+}
+
+/// 1665 for a 1, and 0 for a 0, with no branch on which it is.
+fn decompress_1(a: u8) -> u16 {
+    u16::from(a & 1) * 1665
+}
+
+// ---- Polynomials ----
+
+/// A polynomial, or its transform. Dropping it wipes it.
+#[derive(Clone)]
+struct Poly {
+    at: [u16; N],
+}
+
+impl Drop for Poly {
+    fn drop(&mut self) {
+        self.at.fill(0);
+        black_box(&mut self.at);
+    }
+}
+
+type Vector = [Poly; K];
+
+fn zero_vector() -> Vector {
+    [Poly::zero(), Poly::zero(), Poly::zero()]
+}
+
+impl Poly {
+    fn zero() -> Poly {
+        Poly { at: [0; N] }
+    }
+
+    fn add(&mut self, other: &Poly) {
+        for (slot, b) in self.at.iter_mut().zip(&other.at) {
+            *slot = add(*slot, *b);
+        }
+    }
+
+    /// The number-theoretic transform, FIPS 203 algorithm 9.
+    fn transform(&mut self) {
+        let mut zetas = ZETAS.iter().skip(1);
+        self.layer(128, &mut zetas);
+        self.layer(64, &mut zetas);
+        self.layer(32, &mut zetas);
+        self.layer(16, &mut zetas);
+        self.layer(8, &mut zetas);
+        self.layer(4, &mut zetas);
+        self.layer(2, &mut zetas);
+    }
+
+    fn layer<'a>(&mut self, half: usize, zetas: &mut impl Iterator<Item = &'a u16>)
+        requires { 0 < half × half ≤ 128 }
+    {
+        for block in self.at.chunks_exact_mut(half * 2) {
+            let zeta = zetas.next().copied().unwrap_or(0);
+            if let Some((low, high)) = block.split_at_mut_checked(half) {
+                for (a, b) in low.iter_mut().zip(high.iter_mut()) {
+                    let t = mul(zeta, *b);
+                    *b = sub(*a, t);
+                    *a = add(*a, t);
+                }
+            }
+        }
+    }
+
+    /// Back from the transform, FIPS 203 algorithm 10.
+    fn transform_back(&mut self) {
+        let mut zetas = ZETAS.iter().rev();
+        self.layer_back(2, &mut zetas);
+        self.layer_back(4, &mut zetas);
+        self.layer_back(8, &mut zetas);
+        self.layer_back(16, &mut zetas);
+        self.layer_back(32, &mut zetas);
+        self.layer_back(64, &mut zetas);
+        self.layer_back(128, &mut zetas);
+        // 3303 is 1 / 128.
+        for slot in self.at.iter_mut() {
+            *slot = mul(*slot, 3303);
+        }
+    }
+
+    fn layer_back<'a>(&mut self, half: usize, zetas: &mut impl Iterator<Item = &'a u16>)
+        requires { 0 < half × half ≤ 128 }
+    {
+        for block in self.at.chunks_exact_mut(half * 2) {
+            let zeta = zetas.next().copied().unwrap_or(0);
+            if let Some((low, high)) = block.split_at_mut_checked(half) {
+                for (a, b) in low.iter_mut().zip(high.iter_mut()) {
+                    let t = *a;
+                    *a = add(t, *b);
+                    *b = mul(zeta, sub(*b, t));
+                }
+            }
+        }
+    }
+
+    /// Add the product of two transforms, FIPS 203 algorithms 11 and 12.
+    fn add_product(&mut self, f: &Poly, g: &Poly) {
+        let pairs = f.at.chunks_exact(2).zip(g.at.chunks_exact(2)).zip(&GAMMAS);
+        for (out, ((a, b), gamma)) in self.at.chunks_exact_mut(2).zip(pairs) {
+            if let ([c0, c1], [a0, a1], [b0, b1]) = (out, a, b) {
+                let low = add(mul(*a0, *b0), mul(mul(*a1, *b1), *gamma));
+                let high = add(mul(*a0, *b1), mul(*a1, *b0));
+                *c0 = add(*c0, low);
+                *c1 = add(*c1, high);
+            }
+        }
+    }
+
+    /// A polynomial whose coefficients look random, from a seed that everybody
+    /// knows. FIPS 203 algorithm 7.
+    fn sample(seed: &[u8], row: u8, column: u8) -> Poly {
+        let mut out = Poly::zero();
+        let mut stream = shake128(&[seed, &[column, row]]);
+        let mut count = 0usize;
+        while count < N {
+            for bytes in stream.block().chunks_exact(3) {
+                if let [a, b, c] = bytes {
+                    let first = u16::from(*a) | (u16::from(*b & 15) << 8);
+                    let second = u16::from(*b >> 4) | (u16::from(*c) << 4);
+                    for value in [first, second] {
+                        if value < Q {
+                            if let Some(slot) = out.at.get_mut(count) {
+                                *slot = value;
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// A polynomial whose coefficients are from -2 to 2, from a secret seed. FIPS
+    /// 203 algorithm 8, with eta 2.
+    fn sample_small(seed: &[u8], number: u8) -> Poly {
+        let mut out = Poly::zero();
+        let mut bytes: [u8; 128] = shake256(&[seed, &[number]]);
+        for (pair, byte) in out.at.chunks_exact_mut(2).zip(&bytes) {
+            if let [first, second] = pair {
+                *first = small(*byte & 15);
+                *second = small(*byte >> 4);
+            }
+        }
+        wipe_bytes(&mut bytes);
+        out
+    }
+
+    /// 12 bits for each coefficient.
+    fn write_12(&self, out: &mut [u8]) {
+        for (bytes, pair) in out.chunks_exact_mut(3).zip(self.at.chunks_exact(2)) {
+            if let ([x, y, z], [a, b]) = (bytes, pair) {
+                *x = (*a & 255) as u8;
+                *y = ((*a >> 8) as u8 & 15) | (((*b & 15) as u8) << 4);
+                *z = ((*b >> 4) & 255) as u8;
+            }
+        }
+    }
+
+    /// The opposite of `write_12`, and whether each coefficient was below 3329.
+    fn read_12(bytes: &[u8]) -> (Poly, bool) {
+        let mut out = Poly::zero();
+        let mut fits = true;
+        for (pair, bytes) in out.at.chunks_exact_mut(2).zip(bytes.chunks_exact(3)) {
+            if let ([a, b], [x, y, z]) = (pair, bytes) {
+                *a = u16::from(*x) | (u16::from(*y & 15) << 8);
+                *b = u16::from(*y >> 4) | (u16::from(*z) << 4);
+                fits = fits && *a < Q && *b < Q;
+            }
+        }
+        (out, fits)
+    }
+
+    /// 10 bits for each coefficient, which loses a little.
+    fn write_10(&self, out: &mut [u8]) {
+        for (bytes, four) in out.chunks_exact_mut(5).zip(self.at.chunks_exact(4)) {
+            if let ([v, w, x, y, z], [a, b, c, d]) = (bytes, four) {
+                let [a, b, c, d] = [
+                    compress_10(reduced(*a)),
+                    compress_10(reduced(*b)),
+                    compress_10(reduced(*c)),
+                    compress_10(reduced(*d)),
+                ];
+                *v = (a & 255) as u8;
+                *w = ((a >> 8) as u8 & 3) | (((b & 63) as u8) << 2);
+                *x = ((b >> 6) as u8 & 15) | (((c & 15) as u8) << 4);
+                *y = ((c >> 4) as u8 & 63) | (((d & 3) as u8) << 6);
+                *z = ((d >> 2) & 255) as u8;
+            }
+        }
+    }
+
+    fn read_10(bytes: &[u8]) -> Poly {
+        let mut out = Poly::zero();
+        for (four, bytes) in out.at.chunks_exact_mut(4).zip(bytes.chunks_exact(5)) {
+            if let ([a, b, c, d], [v, w, x, y, z]) = (four, bytes) {
+                *a = decompress_10(u16::from(*v) | (u16::from(*w & 3) << 8));
+                *b = decompress_10(u16::from(*w >> 2) | (u16::from(*x & 15) << 6));
+                *c = decompress_10(u16::from(*x >> 4) | (u16::from(*y & 63) << 4));
+                *d = decompress_10(u16::from(*y >> 6) | (u16::from(*z) << 2));
+            }
+        }
+        out
+    }
+
+    /// 4 bits for each coefficient, which loses more.
+    fn write_4(&self, out: &mut [u8]) {
+        for (byte, pair) in out.iter_mut().zip(self.at.chunks_exact(2)) {
+            if let [a, b] = pair {
+                *byte = compress_4(reduced(*a)) | (compress_4(reduced(*b)) << 4);
+            }
+        }
+    }
+
+    fn read_4(bytes: &[u8]) -> Poly {
+        let mut out = Poly::zero();
+        for (pair, byte) in out.at.chunks_exact_mut(2).zip(bytes) {
+            if let [a, b] = pair {
+                *a = decompress_4(*byte & 15);
+                *b = decompress_4(*byte >> 4);
+            }
+        }
+        out
+    }
+
+    /// The message that is left when only the nearest of 0 and 1 counts.
+    fn message(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (byte, eight) in out.iter_mut().zip(self.at.chunks_exact(8)) {
+            for (place, a) in eight.iter().enumerate() {
+                *byte |= compress_1(reduced(*a)) << (place % 8);
+            }
+        }
+        out
+    }
+
+    fn of_message(message: &[u8; 32]) -> Poly {
+        let mut out = Poly::zero();
+        for (eight, byte) in out.at.chunks_exact_mut(8).zip(message) {
+            for (place, slot) in eight.iter_mut().enumerate() {
+                *slot = decompress_1(*byte >> (place % 8));
+            }
+        }
+        out
+    }
+}
+
+/// Every coefficient here is below 3329 already. This says so to the proof, and
+/// costs a few instructions.
+#[total]
+fn reduced(a: u16) -> u16
+    ensures { result < 3329 }
+    ensures same { a < 3329 → result ≡ a }
+{
+    reduce(u32::from(a))
+}
+
+/// The number of ones in the low two of four bits, less those in the high two.
+fn small(bits: u8) -> u16 {
+    let plus = (bits & 1) + ((bits >> 1) & 1);
+    let minus = ((bits >> 2) & 1) + ((bits >> 3) & 1);
+    sub(u16::from(plus), u16::from(minus))
+}
+
+// ---- The encryption that the key exchange is made of (K-PKE) ----
+
+/// A public key, read and ready to use.
+struct Public {
+    t: Vector,
+    /// The matrix, transformed, row by row.
+    a: [Vector; K],
+}
+
+fn matrix(seed: &[u8]) -> [Vector; K] {
+    let row = |i: u8| [Poly::sample(seed, i, 0), Poly::sample(seed, i, 1), Poly::sample(seed, i, 2)];
+    [row(0), row(1), row(2)]
+}
+
+/// Read a public key, or `None` if one of its numbers is 3329 or more. FIPS 203
+/// section 7.2 asks for this check before a key is used.
+fn read_public(bytes: &[u8; MLKEM768_PUBLIC_LEN]) -> Option<Public> {
+    let (numbers, seed) = bytes.split_at(K * WIDE_POLY);
+    let mut t = zero_vector();
+    let mut fits = true;
+    for (poly, bytes) in t.iter_mut().zip(numbers.chunks_exact(WIDE_POLY)) {
+        let (read, each) = Poly::read_12(bytes);
+        *poly = read;
+        fits = fits && each;
+    }
+    if !fits {
+        return None;
+    }
+    Some(Public { t, a: matrix(seed) })
+}
+
+/// FIPS 203 algorithm 14: encrypt 32 bytes, with randomness that `seed` gives.
+fn encrypt(key: &Public, message: &[u8; 32], seed: &[u8]) -> [u8; MLKEM768_CIPHERTEXT_LEN] {
+    let mut r = [Poly::sample_small(seed, 0), Poly::sample_small(seed, 1), Poly::sample_small(seed, 2)];
+    for poly in r.iter_mut() {
+        poly.transform();
+    }
+    let noise = [Poly::sample_small(seed, 3), Poly::sample_small(seed, 4), Poly::sample_small(seed, 5)];
+
+    let mut out = [0u8; MLKEM768_CIPHERTEXT_LEN];
+    let (first, second) = out.split_at_mut(K * TEN_BIT_POLY);
+    for (column, (bytes, noise)) in first.chunks_exact_mut(TEN_BIT_POLY).zip(&noise).enumerate() {
+        let mut u = Poly::zero();
+        for (row, r) in key.a.iter().zip(&r) {
+            if let Some(a) = row.get(column) {
+                u.add_product(a, r);
+            }
+        }
+        u.transform_back();
+        u.add(noise);
+        u.write_10(bytes);
+    }
+
+    let mut v = Poly::zero();
+    for (t, r) in key.t.iter().zip(&r) {
+        v.add_product(t, r);
+    }
+    v.transform_back();
+    v.add(&Poly::sample_small(seed, 6));
+    v.add(&Poly::of_message(message));
+    v.write_4(second);
+    out
+}
+
+// ---- The key exchange ----
+
+/// A private key for one key exchange. Dropping it wipes it.
+pub struct MlKem768 {
+    s: Vector,
+    public: [u8; MLKEM768_PUBLIC_LEN],
+    public_hash: [u8; 32],
+    /// What an invalid ciphertext gives a secret from.
+    reject: [u8; 32],
+}
+
+impl Drop for MlKem768 {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.reject);
+    }
+}
+
+impl MlKem768 {
+    /// A new private key. `seed` has to be 64 fresh random bytes, that nobody
+    /// else knows. FIPS 203 algorithm 16.
+    pub fn new(seed: &[u8; 64]) -> MlKem768 {
+        let (d, z) = seed.split_at(32);
+        let mut seeds = sha3_512(&[d, &[K as u8]]);
+        let (rho, sigma) = seeds.split_at(32);
+        let a = matrix(rho);
+        let mut s = [Poly::sample_small(sigma, 0), Poly::sample_small(sigma, 1), Poly::sample_small(sigma, 2)];
+        for poly in s.iter_mut() {
+            poly.transform();
+        }
+        let mut t = [Poly::sample_small(sigma, 3), Poly::sample_small(sigma, 4), Poly::sample_small(sigma, 5)];
+        let mut public = [0u8; MLKEM768_PUBLIC_LEN];
+        let (numbers, end) = public.split_at_mut(K * WIDE_POLY);
+        for ((t, row), bytes) in t.iter_mut().zip(&a).zip(numbers.chunks_exact_mut(WIDE_POLY)) {
+            t.transform();
+            for (a, s) in row.iter().zip(&s) {
+                t.add_product(a, s);
+            }
+            t.write_12(bytes);
+        }
+        end.copy_from_slice(rho);
+        let mut reject = [0u8; 32];
+        reject.copy_from_slice(z);
+        wipe_bytes(&mut seeds);
+        MlKem768 { s, public_hash: sha3_256(&[&public]), public, reject }
+    }
+
+    /// The public key, to send to the other side.
+    pub fn public(&self) -> &[u8; MLKEM768_PUBLIC_LEN] {
+        &self.public
+    }
+
+    /// The secret that `ciphertext` holds. FIPS 203 algorithm 18.
+    ///
+    /// A ciphertext that was changed gives another secret, which nobody can
+    /// guess, and nothing here says that it was changed. That is what the
+    /// standard asks for. The two sides notice when they use the secret.
+    pub fn open(&self, ciphertext: &[u8; MLKEM768_CIPHERTEXT_LEN]) -> [u8; 32] {
+        let (first, second) = ciphertext.split_at(K * TEN_BIT_POLY);
+        let mut w = Poly::zero();
+        for (s, bytes) in self.s.iter().zip(first.chunks_exact(TEN_BIT_POLY)) {
+            let mut u = Poly::read_10(bytes);
+            u.transform();
+            w.add_product(s, &u);
+        }
+        w.transform_back();
+        let mut left = Poly::read_4(second);
+        for (slot, b) in left.at.iter_mut().zip(&w.at) {
+            *slot = sub(*slot, *b);
+        }
+        let mut message = left.message();
+
+        let mut made = sha3_512(&[&message, &self.public_hash]);
+        let (key, seed) = made.split_at(32);
+        let mut real = [0u8; 32];
+        real.copy_from_slice(key);
+        let mut other: [u8; 32] = shake256(&[&self.reject, ciphertext]);
+        // This key made the public key, so that is always valid.
+        let again = match read_public(&self.public) {
+            Some(public) => encrypt(&public, &message, seed),
+            None => [0; MLKEM768_CIPHERTEXT_LEN],
+        };
+        let out = secret_for(ciphertext, &again, &real, &other);
+        wipe_bytes(&mut message);
+        wipe_bytes(&mut made);
+        wipe_bytes(&mut real);
+        wipe_bytes(&mut other);
+        out
+    }
+}
+
+/// `real` if the ciphertext is exactly the one that we get when we encrypt
+/// again, and otherwise `other`.
+///
+/// The contract is what keeps the private key safe. If the comparison left out
+/// even a part of the ciphertext, somebody could find out the private key by
+/// changing that part and watching what happens.
+#[total]
+fn secret_for(ciphertext: &[u8], again: &[u8], real: &[u8; 32], other: &[u8; 32]) -> [u8; 32]
+    ensures same { ciphertext.now ≡ again.now → result ≡ real.now }
+    ensures changed { ciphertext.now ≢ again.now → result ≡ other.now }
+{
+    ct_choose(ct_eq(ciphertext, again), real, other)
+}
+
+/// Make a secret and the ciphertext that holds it, for the owner of a public
+/// key. FIPS 203 algorithm 17.
+///
+/// `seed` has to be 32 fresh random bytes, that nobody else knows. A public key
+/// that breaks the rules of the standard gives `None`.
+pub fn mlkem768_encapsulate(
+    public: &[u8; MLKEM768_PUBLIC_LEN],
+    seed: &[u8; 32],
+) -> Option<([u8; MLKEM768_CIPHERTEXT_LEN], [u8; 32])> {
+    let key = read_public(public)?;
+    let mut made = sha3_512(&[seed, &sha3_256(&[public])]);
+    let (secret, coins) = made.split_at(32);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(secret);
+    let ciphertext = encrypt(&key, seed, coins);
+    wipe_bytes(&mut made);
+    Some((ciphertext, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{answers, from_hex, hex};
+
+    fn fixed<const LEN: usize>(bytes: &[u8]) -> [u8; LEN] {
+        bytes.try_into().expect("another length")
+    }
+
+    /// A private key in the standard's own form, which only its tests need.
+    fn expanded(bytes: &[u8]) -> MlKem768 {
+        assert_eq!(bytes.len(), 2400);
+        let mut s = zero_vector();
+        for (poly, bytes) in s.iter_mut().zip(bytes.chunks_exact(WIDE_POLY)) {
+            let (read, fits) = Poly::read_12(bytes);
+            assert!(fits);
+            *poly = read;
+        }
+        MlKem768 {
+            s,
+            public: fixed(&bytes[1152..2336]),
+            public_hash: fixed(&bytes[2336..2368]),
+            reject: fixed(&bytes[2368..]),
+        }
+    }
+
+    #[test]
+    fn keys_are_those_of_nist_and_wycheproof() {
+        for [seed, public, private] in answers(include_str!("answers/mlkem_keys.txt")) {
+            let key = MlKem768::new(&fixed(&from_hex(seed)));
+            assert_eq!(hex(key.public()), public);
+            let mut s = [0u8; K * WIDE_POLY];
+            for (poly, bytes) in key.s.iter().zip(s.chunks_exact_mut(WIDE_POLY)) {
+                poly.write_12(bytes);
+            }
+            assert_eq!(hex(&s), private);
+            assert_eq!(hex(&key.reject), &seed[64..]);
+            assert_eq!(key.public_hash, sha3_256(&[key.public()]));
+        }
+    }
+
+    #[test]
+    fn ciphertexts_are_those_of_nist_and_wycheproof() {
+        let mut refused = 0;
+        for [seed, public, ciphertext, secret, valid] in answers(include_str!("answers/mlkem_encapsulate.txt")) {
+            let Ok(public) = <[u8; MLKEM768_PUBLIC_LEN]>::try_from(&from_hex(public)[..]) else {
+                assert_eq!(valid, "0");
+                continue;
+            };
+            let made = mlkem768_encapsulate(&public, &fixed(&from_hex(seed)));
+            assert_eq!(made.is_some(), valid == "1");
+            match made {
+                Some((c, k)) => assert!(hex(&c) == ciphertext && hex(&k) == secret),
+                None => refused += 1,
+            }
+        }
+        // Each of them has one number that is too large.
+        assert!(refused > 100);
+    }
+
+    #[test]
+    fn public_keys_are_checked_as_nist_does() {
+        for [public, valid] in answers(include_str!("answers/mlkem_public_keys.txt")) {
+            let fits = match <[u8; MLKEM768_PUBLIC_LEN]>::try_from(&from_hex(public)[..]) {
+                Ok(public) => mlkem768_encapsulate(&public, &[7; 32]).is_some(),
+                Err(_) => false,
+            };
+            assert_eq!(fits, valid == "1");
+        }
+    }
+
+    #[test]
+    fn secrets_are_those_of_nist_and_wycheproof() {
+        for [seed, ciphertext, secret, valid] in answers(include_str!("answers/mlkem_open.txt")) {
+            let seed = <[u8; 64]>::try_from(&from_hex(seed)[..]);
+            let ciphertext = <[u8; MLKEM768_CIPHERTEXT_LEN]>::try_from(&from_hex(ciphertext)[..]);
+            // The ones that aren't valid have another length, which the types refuse.
+            match (seed, ciphertext) {
+                (Ok(seed), Ok(ciphertext)) => {
+                    assert_eq!(valid, "1");
+                    assert_eq!(hex(&MlKem768::new(&seed).open(&ciphertext)), secret);
+                }
+                _ => assert_eq!(valid, "0"),
+            }
+        }
+        for [private, ciphertext, secret] in answers(include_str!("answers/mlkem_open_expanded.txt")) {
+            let key = expanded(&from_hex(private));
+            assert_eq!(hex(&key.open(&fixed(&from_hex(ciphertext)))), secret);
+        }
+    }
+
+    /// A change to any byte gives the secret that the standard says: SHAKE256
+    /// of the key's last 32 bytes and the ciphertext that came.
+    #[test]
+    fn a_change_to_any_byte_gives_the_other_secret() {
+        let key = MlKem768::new(&[3; 64]);
+        let (ciphertext, secret) = mlkem768_encapsulate(key.public(), &[5; 32]).unwrap();
+        assert_eq!(key.open(&ciphertext), secret);
+        for index in 0..ciphertext.len() {
+            let mut changed = ciphertext;
+            changed[index] ^= 1 << (index % 8);
+            assert_eq!(key.open(&changed), shake256::<32>(&[&[3; 32], &changed]));
+        }
+    }
+
+    #[test]
+    fn the_numbers_of_the_transform_are_powers_of_17() {
+        let power = |exponent: u32| (0..exponent).fold(1, |out, _| out * 17 % 3329);
+        for i in 0..128u8 {
+            let reversed = u32::from(i.reverse_bits() >> 1);
+            assert_eq!(u32::from(ZETAS[usize::from(i)]), power(reversed));
+            assert_eq!(u32::from(GAMMAS[usize::from(i)]), power(2 * reversed + 1));
+        }
+    }
+
+    /// Every input of the functions for one coefficient, against a division.
+    #[test]
+    fn rounding_is_the_standards_for_every_coefficient() {
+        for a in 0..Q {
+            for (bits, made) in [(1, u16::from(compress_1(a))), (4, u16::from(compress_4(a))), (10, compress_10(a))] {
+                let exact = (((u32::from(a) << (bits + 1)) + 3329) / (2 * 3329)) % (1 << bits);
+                assert_eq!(u32::from(made), exact);
+            }
+        }
+        for a in 0..1024u16 {
+            let exact = |bits: u32| (((u32::from(a) * 3329 * 2) + (1 << bits)) >> (bits + 1)) as u16;
+            assert_eq!(decompress_10(a), exact(10));
+            if a < 16 {
+                assert_eq!(decompress_4(a as u8), exact(4));
+            }
+            if a < 2 {
+                assert_eq!(decompress_1(a as u8), exact(1));
+            }
+        }
+    }
+}

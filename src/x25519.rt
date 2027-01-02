@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: MIT
+
+//! X25519 (RFC 7748): two sides agree on a secret over an open line.
+//!
+//! Each side multiplies a point of Curve25519 by its own secret number and
+//! sends the result. Multiplying the other side's result by the same number
+//! gives both of them the same point, which nobody else can work out.
+//!
+//! The multiplication is Montgomery's ladder, as the RFC writes it. It does the
+//! same work for every bit of the secret number, and swaps two points by mask.
+
+use crate::modular::{bit, choose, from_bytes, is_zero, write_bytes, Modulus};
+use crate::wipe::{wipe_bytes, wipe_lanes};
+
+type Limbs = crate::modular::Limbs<4>;
+
+/// The field prime, `2^255 - 19`.
+const FIELD: Modulus<4> = Modulus {
+    m: [0xffffffffffffffed, 0xffffffffffffffff, 0xffffffffffffffff, 0x7fffffffffffffff],
+    r2: [1444, 0, 0, 0],
+    one: [38, 0, 0, 0],
+    inv: 0x86bca1af286bca1b,
+};
+
+/// `(486662 - 2) / 4`, where the curve is `y^2 = x^3 + 486662x^2 + x`. In
+/// Montgomery form.
+const A24: Limbs = [4623270, 0, 0, 0];
+
+/// A key for one agreement. Dropping it wipes it on a best-effort basis; see the
+/// crate notes.
+pub struct X25519Key {
+    secret: [u8; 32],
+    public: [u8; 32],
+}
+
+impl X25519Key {
+    /// A key from 32 random bytes. Every value is a valid key.
+    pub fn new(random: &[u8; 32]) -> X25519Key {
+        let mut base = [0u8; 32];
+        base[0] = 9;
+        X25519Key { secret: *random, public: multiply(random, &base) }
+    }
+
+    /// The part to send to the other side.
+    pub fn public(&self) -> &[u8; 32] {
+        &self.public
+    }
+
+    /// The secret that both sides share, from the other side's public part.
+    ///
+    /// It is `None` when the result is all zeros. That only happens when the other
+    /// side sent one of the few points that give everybody the same result, so
+    /// the secret would be no secret. TLS 1.3 says to refuse it.
+    pub fn agree(&self, other: &[u8; 32]) -> Option<[u8; 32]> {
+        let shared = multiply(&self.secret, other);
+        let limbs: Limbs = from_bytes(&shared);
+        if is_zero(&limbs) == 1 { None } else { Some(shared) }
+    }
+}
+
+impl Drop for X25519Key {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.secret);
+    }
+}
+
+/// The RFC's function `X25519`: 32 bytes each, least significant first.
+fn multiply(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
+    let mut bytes = *scalar;
+    bytes.reverse();
+    let mut scalar: Limbs = from_bytes(&bytes);
+    wipe_bytes(&mut bytes);
+    // Clear three bits at the bottom and one at the top, and set the one below
+    // it, as the RFC says to.
+    scalar[0] &= 0xfffffffffffffff8;
+    scalar[3] = (scalar[3] & 0x7fffffffffffffff) | 0x4000000000000000;
+
+    bytes = *point;
+    bytes.reverse();
+    let mut point: Limbs = from_bytes(&bytes);
+    point[3] &= 0x7fffffffffffffff;
+    // That is below twice the prime, so at most one subtraction is needed. The
+    // RFC says to accept the numbers from the prime up.
+    let mut product = ladder(&scalar, &FIELD.reduce(&point, 0));
+    write_bytes(&product, &mut bytes);
+    bytes.reverse();
+    wipe_lanes(&mut scalar);
+    wipe_lanes(&mut product);
+    bytes
+}
+
+/// The `x` coordinate of `scalar` times the point whose `x` is `point`. A number
+/// is a fraction `x / z`, and `b` is always one more times the point than `a`.
+fn ladder(scalar: &Limbs, point: &Limbs) -> Limbs {
+    let f = &FIELD;
+    let start = f.enter(point);
+    let (mut ax, mut az) = (f.one, [0; 4]);
+    let (mut bx, mut bz) = (start, f.one);
+    let mut swapped = 0;
+    for index in (0..255usize).rev() {
+        let next = bit(scalar, index);
+        // Two swaps in a row change nothing, so they are left out together.
+        (ax, bx) = swap(swapped ^ next, &ax, &bx);
+        (az, bz) = swap(swapped ^ next, &az, &bz);
+        swapped = next;
+        let (sum, difference) = (f.add(&ax, &az), f.sub(&ax, &az));
+        let (sum2, difference2) = (f.mul(&sum, &sum), f.mul(&difference, &difference));
+        let gap = f.sub(&sum2, &difference2);
+        let left = f.mul(&f.sub(&bx, &bz), &sum);
+        let right = f.mul(&f.add(&bx, &bz), &difference);
+        let (cross, away) = (f.add(&left, &right), f.sub(&left, &right));
+        bx = f.mul(&cross, &cross);
+        bz = f.mul(&start, &f.mul(&away, &away));
+        ax = f.mul(&sum2, &difference2);
+        az = f.mul(&gap, &f.add(&sum2, &f.mul(&A24, &gap)));
+    }
+    let x = choose(swapped, &bx, &ax);
+    let z = choose(swapped, &bz, &az);
+    f.leave(&f.mul(&x, &f.invert(&z)))
+}
+
+/// `(b, a)` if `flag` is 1, and `(a, b)` if it is 0.
+#[total]
+fn swap(flag: u64, a: &Limbs, b: &Limbs) -> (Limbs, Limbs)
+    ensures swapped { flag ≡ 1 → result ≡ (b.now, a.now) }
+    ensures kept { flag ≡ 0 → result ≡ (a.now, b.now) }
+{
+    (choose(flag, b, a), choose(flag, a, b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modular::{small, subtract};
+    use crate::test_util::{answers, from_hex, hex};
+
+    fn array(text: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&from_hex(text));
+        out
+    }
+
+    #[test]
+    fn wycheproof_agreements() {
+        for [private, public, shared, allowed] in answers(include_str!("answers/x25519.txt")) {
+            let found = X25519Key::new(&array(private)).agree(&array(public));
+            // The ones that aren't allowed are all zeros.
+            assert_eq!(found.map(|bytes| hex(&bytes)), if allowed == "1" { Some(shared.to_string()) } else { None });
+        }
+    }
+
+    // RFC 7748, section 6.1.
+    #[test]
+    fn rfc7748_both_sides_agree() {
+        let alice = X25519Key::new(&array("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"));
+        let bob = X25519Key::new(&array("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"));
+        assert_eq!(hex(alice.public()), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        assert_eq!(hex(bob.public()), "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        let shared = alice.agree(bob.public()).unwrap();
+        assert_eq!(hex(&shared), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+        assert_eq!(bob.agree(alice.public()), Some(shared));
+    }
+
+    // RFC 7748, section 5.2: each result is the next scalar.
+    #[test]
+    fn rfc7748_a_thousand_times() {
+        let mut scalar = [0u8; 32];
+        scalar[0] = 9;
+        let mut point = scalar;
+        for round in 0..1000u32 {
+            let next = multiply(&scalar, &point);
+            point = scalar;
+            scalar = next;
+            if round == 0 {
+                assert_eq!(hex(&scalar), "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079");
+            }
+        }
+        assert_eq!(hex(&scalar), "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51");
+    }
+
+    #[test]
+    fn the_constants_are_what_they_say() {
+        assert_eq!(FIELD.enter(&small(1)), FIELD.one);
+        assert_eq!(FIELD.enter(&small(121665)), A24);
+        assert_eq!(FIELD.m[0].wrapping_mul(FIELD.inv), u64::MAX);
+        let (last, _) = subtract(&FIELD.m, &small(1));
+        assert_eq!(FIELD.add(&last, &small(1)), [0; 4]);
+        let wide = FIELD.enter(&last);
+        assert_eq!(FIELD.leave(&FIELD.mul(&wide, &wide)), small(1));
+    }
+
+    /// Keys always have a lowest bit of 0. Here the numbers are also odd.
+    #[test]
+    fn the_ladder_works_for_every_number() {
+        let nine = small(9);
+        assert_eq!(ladder(&small(0), &nine), small(0));
+        assert_eq!(ladder(&small(1), &nine), nine);
+        for (a, b) in [(2u64, 3u64), (3, 5), (7, 8), (1 << 31, 0xffff_ffff)] {
+            let (left, right) = (ladder(&small(b), &nine), ladder(&small(a), &nine));
+            assert_eq!(ladder(&small(a), &left), ladder(&small(b), &right));
+            assert_eq!(ladder(&small(a * b), &nine), ladder(&small(a), &left));
+            assert_ne!(left, right);
+        }
+    }
+
+    #[test]
+    fn the_bits_that_are_not_used_change_nothing() {
+        let key = [0x35u8; 32];
+        let point = *X25519Key::new(&[7; 32]).public();
+        let usual = multiply(&key, &point);
+        for (at, mask) in [(0usize, 7u8), (31, 0x80)] {
+            let mut other = key;
+            other[at] ^= mask;
+            assert_eq!(multiply(&other, &point), usual);
+        }
+        let mut other = key;
+        other[31] ^= 0x40;
+        assert_eq!(multiply(&other, &point), usual);
+        let mut other = point;
+        other[31] ^= 0x80;
+        assert_eq!(multiply(&key, &other), usual);
+        other[0] ^= 1;
+        assert_ne!(multiply(&key, &other), usual);
+    }
+}

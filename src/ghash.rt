@@ -1,0 +1,195 @@
+// Portions copyright The RustCrypto Project Developers (polyval 0.7.3, ghash
+// 0.6.0), after BearSSL's ghash_ctmul64.c, copyright Thomas Pornin.
+// SPDX-License-Identifier: MIT
+
+//! GHASH, the authenticator of AES-GCM (NIST SP 800-38D).
+//!
+//! It multiplies numbers without carries. Processors have an instruction for
+//! that, which Rattle can't use, and a table would give secrets away through
+//! the time of its lookups. Here it is made from ordinary multiplications of
+//! numbers that have only every fourth bit, so that the carries land in the gaps
+//! and can be masked out.
+//!
+//! The bits of GCM's numbers are in the opposite order. RFC 8452, appendix A,
+//! says how to get the same result from POLYVAL, which has them in the usual
+//! order, and that is what this does.
+
+use std::hint::black_box;
+
+/// The product of two numbers without carries: its lower 64 bits.
+fn multiply_low(x: u64, y: u64) -> u64 {
+    const M0: u64 = 0x1111_1111_1111_1111;
+    const M1: u64 = M0 << 1;
+    const M2: u64 = M0 << 2;
+    const M3: u64 = M0 << 3;
+    let (x0, x1, x2, x3) = (x & M0, x & M1, x & M2, x & M3);
+    let (y0, y1, y2, y3) = (y & M0, y & M1, y & M2, y & M3);
+    let z0 = x0.wrapping_mul(y0) ^ x1.wrapping_mul(y3) ^ x2.wrapping_mul(y2) ^ x3.wrapping_mul(y1);
+    let z1 = x0.wrapping_mul(y1) ^ x1.wrapping_mul(y0) ^ x2.wrapping_mul(y3) ^ x3.wrapping_mul(y2);
+    let z2 = x0.wrapping_mul(y2) ^ x1.wrapping_mul(y1) ^ x2.wrapping_mul(y0) ^ x3.wrapping_mul(y3);
+    let z3 = x0.wrapping_mul(y3) ^ x1.wrapping_mul(y2) ^ x2.wrapping_mul(y1) ^ x3.wrapping_mul(y0);
+    (z0 & M0) | (z1 & M1) | (z2 & M2) | (z3 & M3)
+}
+
+/// The 256 bits of a product, before it is reduced.
+#[derive(Clone, Copy)]
+struct Product([u64; 4]);
+
+/// The upper halves come from the same multiplication with the bits reversed.
+fn multiply(a: u128, b: u128) -> Product {
+    let (a0, a1) = (a as u64, (a >> 64) as u64);
+    let (b0, b1) = (b as u64, (b >> 64) as u64);
+    let (a0r, a1r, b0r, b1r) = (a0.reverse_bits(), a1.reverse_bits(), b0.reverse_bits(), b1.reverse_bits());
+
+    let low = multiply_low(b0, a0);
+    let high = multiply_low(b1, a1);
+    let middle = multiply_low(b0 ^ b1, a0 ^ a1) ^ low ^ high;
+    let low_r = multiply_low(b0r, a0r);
+    let high_r = multiply_low(b1r, a1r);
+    let middle_r = multiply_low(b0r ^ b1r, a0r ^ a1r) ^ low_r ^ high_r;
+
+    Product([
+        low,
+        (low_r.reverse_bits() >> 1) ^ middle,
+        high ^ (middle_r.reverse_bits() >> 1),
+        high_r.reverse_bits() >> 1,
+    ])
+}
+
+/// Modulo x^128 + x^127 + x^126 + x^121 + 1.
+fn reduce(product: Product) -> u128 {
+    let Product([v0, mut v1, mut v2, mut v3]) = product;
+    v2 ^= v0 ^ (v0 >> 1) ^ (v0 >> 2) ^ (v0 >> 7);
+    v1 ^= (v0 << 63) ^ (v0 << 62) ^ (v0 << 57);
+    v3 ^= v1 ^ (v1 >> 1) ^ (v1 >> 2) ^ (v1 >> 7);
+    v2 ^= (v1 << 63) ^ (v1 << 62) ^ (v1 << 57);
+    u128::from(v2) | (u128::from(v3) << 64)
+}
+
+/// Times `x`, which makes up for the order of the bits.
+fn times_x(a: u128) -> u128 {
+    let top = a >> 127;
+    (a << 1) ^ top ^ (top << 127) ^ (top << 126) ^ (top << 121)
+}
+
+/// The key of GHASH, with its powers. Dropping it wipes it.
+pub(crate) struct GhashKey {
+    /// The key to the power of 4, 3, 2 and 1.
+    powers: [u128; 4],
+}
+
+impl Drop for GhashKey {
+    fn drop(&mut self) {
+        self.powers.fill(0);
+        black_box(self);
+    }
+}
+
+impl GhashKey {
+    pub fn new(key: &[u8; 16]) -> GhashKey {
+        let one = times_x(u128::from_be_bytes(*key));
+        let two = reduce(multiply(one, one));
+        let three = reduce(multiply(two, one));
+        GhashKey { powers: [reduce(multiply(three, one)), three, two, one] }
+    }
+
+    /// Hash `extra`, `data` and their lengths in bits. Zeros follow each of the
+    /// two until its length is a multiple of 16.
+    pub fn hash(&self, extra: &[u8], data: &[u8]) -> u128 {
+        let sum = self.add(self.add(0, extra), data);
+        let lengths = (u128::from((extra.len() as u64).wrapping_mul(8)) << 64)
+            | u128::from((data.len() as u64).wrapping_mul(8));
+        self.add(sum, &lengths.to_be_bytes())
+    }
+
+    /// Four blocks at a time, with one reduction for all of them.
+    fn add(&self, mut sum: u128, data: &[u8]) -> u128 {
+        let [_, _, _, one] = self.powers;
+        for chunk in data.chunks(64) {
+            if chunk.len() > 48 {
+                let mut total = [0u64; 4];
+                for (block, power) in chunk.chunks(16).zip(&self.powers) {
+                    let Product(each) = multiply(sum ^ number(block), *power);
+                    sum = 0;
+                    for (slot, part) in total.iter_mut().zip(each) {
+                        *slot ^= part;
+                    }
+                }
+                sum = reduce(Product(total));
+            } else {
+                for block in chunk.chunks(16) {
+                    sum = reduce(multiply(sum ^ number(block), one));
+                }
+            }
+        }
+        sum
+    }
+}
+
+/// Up to 16 bytes, big-endian, with zeros after them.
+fn number(bytes: &[u8]) -> u128 {
+    let mut block = [0u8; 16];
+    for (slot, byte) in block.iter_mut().zip(bytes) {
+        *slot = *byte;
+    }
+    u128::from_be_bytes(block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RFC 8452, appendix A: GHASH and POLYVAL of the same two blocks.
+    #[test]
+    fn the_example_of_rfc_8452() {
+        let key = 0x25629347589242761d31f826ba4b757bu128;
+        let first = 0x4f4f95668c83dfb6401762bb2d01a262u128;
+        let second = 0xd1a24ddd2721d006bbe45f20d3c9f362u128;
+        let ghash = GhashKey::new(&key.to_be_bytes());
+        let sum = ghash.add(ghash.add(0, &first.to_be_bytes()), &second.to_be_bytes());
+        assert_eq!(sum, 0xbd9b3997046731fb96251b91f9c99d7a);
+    }
+
+    /// A slow way that follows the definition, one bit at a time.
+    fn slow(x: u128, y: u128) -> u128 {
+        let (mut z, mut v) = (0u128, y);
+        for bit in (0..128).rev() {
+            if (x >> bit) & 1 == 1 {
+                z ^= v;
+            }
+            v = if v & 1 == 1 { (v >> 1) ^ (0xe1 << 120) } else { v >> 1 };
+        }
+        z
+    }
+
+    #[test]
+    fn products_are_those_of_the_definition() {
+        let mut x = 0x0123456789abcdeffedcba9876543210u128;
+        for round in 0..200u32 {
+            let key = match round {
+                0 => 0,
+                1 => 1,
+                2 => 1 << 127,
+                3 => u128::MAX,
+                _ => x.rotate_left(round * 11) ^ 0x9e3779b97f4a7c15,
+            };
+            let ghash = GhashKey::new(&key.to_be_bytes());
+            assert_eq!(ghash.add(0, &x.to_be_bytes()), slow(x, key));
+            x = slow(x, 0x66e94bd4ef8a2c3b884cfa59ca342b2e) ^ u128::from(round);
+        }
+    }
+
+    #[test]
+    fn four_at_once_are_the_same_as_one_by_one() {
+        let data: Vec<u8> = (0..300).map(|i| (i * 31 + 7) as u8).collect();
+        let key = 0x66e94bd4ef8a2c3b884cfa59ca342b2eu128;
+        let ghash = GhashKey::new(&key.to_be_bytes());
+        for len in 0..data.len() {
+            let mut sum = 0;
+            for block in data[..len].chunks(16) {
+                sum = slow(sum ^ number(block), key);
+            }
+            assert_eq!(ghash.add(0, &data[..len]), sum);
+        }
+    }
+}

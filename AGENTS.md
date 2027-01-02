@@ -5,11 +5,13 @@
 - Develop on the Linux VM. Build and run there.
 - Work on a branch. Commit and push only when asked.
 - One change at a time.
-- Follow RustCrypto's `sha2`, `hmac`, and `pbkdf2` as the design guide. Credit ported code in the file header and in `NOTICE`.
+- Port from RustCrypto and libcrux where you can, and follow their design. Credit ported code in the file header and in `NOTICE`, with its version.
 - Keep this library minimal: only primitives that Rattle libraries or apps use.
 - No branches or table lookups on secret data. Compare secrets with `ct_eq`. Wipe secret buffers.
 - Keep the library proved. Do not add `proved = False` targets.
-- Test against published vectors. Regenerate `src/vectors.rt` with `scripts/gen_vectors.py`, which re-checks each one against Python's hashlib.
+- Test against published vectors. Regenerate `src/vectors.rt` and `src/answers` with `scripts/fetch_vectors.sh`. Never type a test value from memory: get it from the standard.
+- After a change to anything that handles a secret, run `scripts/timing.py` on both builds. After a change to any function, run `scripts/compare.py` for a few minutes.
+- All arithmetic for large numbers is in `src/modular.rt`, with one proof for every size. Do not write a second one.
 - Use the Rust dialect and Bazel. Start each file with `SPDX-License-Identifier: MIT`. Put no copyright notice of our own on anything, and keep every notice of an outside project.
 - `ct_eq` is proved to be `true` exactly when both sides hold the same bytes. A function that says yes or no about a secret needs a contract for both answers.
 - `zeroize` is proved to set every byte to zero. Its rule is `zeroed` in `specs/Lib.antt`, and the proof is in `proofs/Wiping.antt`.

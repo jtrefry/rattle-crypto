@@ -1,12 +1,13 @@
 // Portions copyright The RustCrypto Project Developers (keccak 0.1.5, sha3 0.10.8).
 // SPDX-License-Identifier: MIT
 
-//! Keccak-256, the hash Ethereum uses for addresses, signed messages, and
-//! ABI selectors.
+//! The Keccak sponge: SHA-3 and SHAKE (FIPS 202), and Keccak-256, the hash
+//! Ethereum uses for addresses, signed messages, and ABI selectors.
 //!
-//! Keccak-256 is the Keccak sponge with a 1088-bit rate and the original
-//! `0x01` padding. FIPS 202's SHA3-256 is the same sponge with `0x06`
-//! padding, so the two give different digests. The permutation is
+//! All of them are one sponge. They differ in how many bytes it takes in at a
+//! time, which is its rate, and in the bits that mark the end of the message.
+//! Keccak-256 has the original `0x01`, SHA-3 has `0x06`, and SHAKE has `0x1f`,
+//! so Keccak-256 and SHA3-256 give different digests. The permutation is
 //! Keccak-f[1600] as in RustCrypto's `keccak`: theta, rho and pi, chi, and
 //! iota on 25 lanes of 64 bits, 24 rounds. Every step is a rotate, xor,
 //! and, or not on fixed indexes, so the work does not depend on the input's
@@ -17,11 +18,19 @@ use crate::wipe::{wipe_bytes, wipe_lanes};
 /// Keccak-256 digest length in bytes.
 pub const KECCAK256_LEN: usize = 32;
 
-/// Sponge rate for a 256-bit digest: 1600 - 2 * 256 bits.
-const RATE: usize = 136;
+/// Sponge rate for a 256-bit digest, and for SHAKE256: 1600 - 2 * 256 bits.
+const NARROW_RATE: usize = 136;
+/// Sponge rate for a 512-bit digest: 1600 - 2 * 512 bits.
+const WIDE_RATE: usize = 72;
+/// Sponge rate for SHAKE128: 1600 - 2 * 128 bits.
+const SHAKE128_RATE: usize = 168;
 
 /// Keccak padding: the first pad bit only.
 const KECCAK_PAD: u8 = 0x01;
+/// SHA-3 padding: the `01` domain bits, then the first pad bit.
+const SHA3_PAD: u8 = 0x06;
+/// SHAKE padding: the `1111` domain bits, then the first pad bit.
+const SHAKE_PAD: u8 = 0x1f;
 
 /// Iota round constants, FIPS 202 section 3.2.5.
 const RC: [u64; 24] = [
@@ -46,11 +55,31 @@ pub fn keccak256(data: &[u8]) -> [u8; KECCAK256_LEN] {
     hasher.finalize()
 }
 
+/// SHA3-256 of the pieces of `data`, which count as one message.
+pub(crate) fn sha3_256(data: &[&[u8]]) -> [u8; 32] {
+    Sponge::<NARROW_RATE>::of(SHA3_PAD, data).squeeze().take()
+}
+
+/// SHA3-512 of the pieces of `data`, which count as one message.
+pub(crate) fn sha3_512(data: &[&[u8]]) -> [u8; 64] {
+    Sponge::<WIDE_RATE>::of(SHA3_PAD, data).squeeze().take()
+}
+
+/// The start of SHAKE256's output, up to one block of it. ML-KEM needs no more.
+pub(crate) fn shake256<const N: usize>(data: &[&[u8]]) -> [u8; N] {
+    Sponge::<NARROW_RATE>::of(SHAKE_PAD, data).squeeze().take()
+}
+
+/// SHAKE128's output, which has no end, a block at a time.
+pub(crate) fn shake128(data: &[&[u8]]) -> Squeezer<SHAKE128_RATE> {
+    Sponge::<SHAKE128_RATE>::of(SHAKE_PAD, data).squeeze()
+}
+
 /// A streaming Keccak-256 hasher. Dropping it, or finishing it, wipes its
 /// state on a best-effort basis; see the crate notes.
 #[derive(Clone)]
 pub struct Keccak256 {
-    sponge: Sponge,
+    sponge: Sponge<NARROW_RATE>,
 }
 
 impl Keccak256 {
@@ -67,13 +96,13 @@ impl Keccak256 {
 
     /// Finish the message and return its digest.
     pub fn finalize(self) -> [u8; KECCAK256_LEN] {
-        self.sponge.finalize()
+        self.sponge.squeeze().take()
     }
 }
 
-/// Keccak sponge with a 136-byte rate and a 32-byte output.
+/// A Keccak sponge that takes in `RATE` bytes at a time.
 #[derive(Clone)]
-struct Sponge {
+struct Sponge<const RATE: usize> {
     lanes: [u64; 25],
     buffer: [u8; RATE],
     /// Bytes waiting in `buffer`, always below `RATE`.
@@ -81,8 +110,8 @@ struct Sponge {
     pad: u8,
 }
 
-impl Sponge {
-    fn new(pad: u8) -> Sponge {
+impl<const RATE: usize> Sponge<RATE> {
+    fn new(pad: u8) -> Sponge<RATE> {
         Sponge {
             lanes: [0; 25],
             buffer: [0; RATE],
@@ -91,8 +120,20 @@ impl Sponge {
         }
     }
 
-    fn update(&mut self, data: &[u8]) {
-        let room = RATE.saturating_sub(self.buffered) % RATE;
+    fn of(pad: u8, data: &[&[u8]]) -> Sponge<RATE>
+        requires { 0 < RATE }
+    {
+        let mut sponge = Sponge::new(pad);
+        for piece in data {
+            sponge.update(piece);
+        }
+        sponge
+    }
+
+    fn update(&mut self, data: &[u8])
+        requires { 0 < RATE }
+    {
+        let room = if self.buffered == 0 { 0 } else { RATE.saturating_sub(self.buffered) };
         let (start, rest) = data.split_at(room.min(data.len()));
         self.fill(start);
         let blocks = rest.chunks_exact(RATE);
@@ -116,7 +157,8 @@ impl Sponge {
         }
     }
 
-    fn finalize(mut self) -> [u8; KECCAK256_LEN] {
+    /// End the message. What comes out is the digest.
+    fn squeeze(mut self) -> Squeezer<RATE> {
         let mut block = [0u8; RATE];
         for (slot, byte) in block.iter_mut().zip(self.buffer.iter().take(self.buffered)) {
             *slot = *byte;
@@ -125,26 +167,61 @@ impl Sponge {
         if let Some(slot) = block.get_mut(self.buffered) {
             *slot ^= self.pad;
         }
-        block[RATE - 1] ^= 0x80;
+        if let Some(last) = block.last_mut() {
+            *last ^= 0x80;
+        }
         absorb(&mut self.lanes, &block);
         wipe_bytes(&mut block);
-        let mut out = [0u8; KECCAK256_LEN];
-        for index in 0..4 {
-            out[index * 8..index * 8 + 8].copy_from_slice(&self.lanes[index].to_le_bytes());
-        }
-        out
+        Squeezer { lanes: self.lanes }
     }
 }
 
-impl Drop for Sponge {
+/// The output of a sponge.
+pub(crate) struct Squeezer<const RATE: usize> {
+    lanes: [u64; 25],
+}
+
+impl<const RATE: usize> Squeezer<RATE> {
+    /// The first `N` bytes, which have to fit in one block.
+    fn take<const N: usize>(self) -> [u8; N] {
+        let mut out = [0u8; N];
+        self.read(&mut out);
+        out
+    }
+
+    /// The next block of output.
+    pub fn block(&mut self) -> [u8; RATE] {
+        let mut out = [0u8; RATE];
+        self.read(&mut out);
+        keccak_f(&mut self.lanes);
+        out
+    }
+
+    /// Copy the lanes that are there, little-endian, to as much of `out` as
+    /// they fill.
+    fn read(&self, out: &mut [u8]) {
+        for (bytes, lane) in out.chunks_mut(8).zip(&self.lanes) {
+            for (slot, byte) in bytes.iter_mut().zip(lane.to_le_bytes()) {
+                *slot = byte;
+            }
+        }
+    }
+}
+
+impl<const RATE: usize> Drop for Squeezer<RATE> {
+    fn drop(&mut self) {
+        wipe_lanes(&mut self.lanes);
+    }
+}
+
+impl<const RATE: usize> Drop for Sponge<RATE> {
     fn drop(&mut self) {
         wipe_lanes(&mut self.lanes);
         wipe_bytes(&mut self.buffer);
     }
 }
 
-/// Xor one `RATE`-byte block into the first 17 lanes, little-endian, then
-/// permute.
+/// Xor one block into the first lanes, little-endian, then permute.
 fn absorb(lanes: &mut [u64; 25], block: &[u8]) {
     for (lane, bytes) in lanes.iter_mut().zip(block.chunks_exact(8)) {
         if let [a, b, c, d, e, f, g, h] = bytes {
@@ -192,17 +269,10 @@ fn keccak_f(lanes: &mut [u64; 25]) {
 mod tests {
     use super::*;
     use crate::test_util::{from_hex, hex};
-    use crate::vectors::{KECCAK256_KNOWN, KECCAK256_SWEEP, SHA3_256_KNOWN, SHA3_256_SWEEP};
-
-    /// FIPS 202 SHA-3 padding: the `01` domain bits, then the first pad bit.
-    /// It checks the sponge against SHA3-256 references.
-    const SHA3_PAD: u8 = 0x06;
-
-    fn sha3_256(data: &[u8]) -> [u8; KECCAK256_LEN] {
-        let mut sponge = Sponge::new(SHA3_PAD);
-        sponge.update(data);
-        sponge.finalize()
-    }
+    use crate::vectors::{
+        KECCAK256_KNOWN, KECCAK256_SWEEP, SHA3_256_KNOWN, SHA3_256_SWEEP, SHA3_512_SWEEP, SHAKE128_LONG,
+        SHAKE128_SWEEP, SHAKE256_SWEEP,
+    };
 
     fn pattern(len: usize) -> Vec<u8> {
         (0..len).map(|index| ((index * 31 + 7) & 0xff) as u8).collect()
@@ -213,7 +283,7 @@ mod tests {
     #[test]
     fn the_sponge_matches_sha3_256() {
         for (message, digest) in SHA3_256_KNOWN.iter() {
-            assert_eq!(hex(&sha3_256(&from_hex(message))), *digest);
+            assert_eq!(hex(&sha3_256(&[&from_hex(message)])), *digest);
         }
     }
 
@@ -232,7 +302,7 @@ mod tests {
         let mut sha3_all = Keccak256::new();
         for len in 0..=300 {
             keccak_all.update(&keccak256(&pattern(len)));
-            sha3_all.update(&sha3_256(&pattern(len)));
+            sha3_all.update(&sha3_256(&[&pattern(len)]));
         }
         assert_eq!(hex(&keccak_all.finalize()), KECCAK256_SWEEP);
         assert_eq!(hex(&sha3_all.finalize()), SHA3_256_SWEEP);
@@ -258,8 +328,41 @@ mod tests {
         }
     }
 
+    /// The references come from Python's hashlib, which is OpenSSL.
+    #[test]
+    fn every_length_up_to_300_matches_for_the_other_sponges() {
+        let (mut wide, mut one, mut two) = (Vec::new(), Vec::new(), Vec::new());
+        for len in 0..=300 {
+            let data = pattern(len);
+            let (front, back) = data.split_at(len / 3);
+            wide.extend_from_slice(&sha3_512(&[front, back]));
+            one.extend_from_slice(&shake128(&[front, back]).block());
+            two.extend_from_slice(&shake256::<136>(&[front, back]));
+        }
+        assert_eq!(hex(&sha3_256(&[&wide])), SHA3_512_SWEEP);
+        assert_eq!(hex(&sha3_256(&[&one])), SHAKE128_SWEEP);
+        assert_eq!(hex(&sha3_256(&[&two])), SHAKE256_SWEEP);
+    }
+
+    #[test]
+    fn shake128_goes_on_after_the_first_block() {
+        let mut squeezer = shake128(&[b"", b"abc"]);
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            out.extend_from_slice(&squeezer.block());
+        }
+        assert_eq!(hex(&out), SHAKE128_LONG);
+    }
+
+    #[test]
+    fn a_shorter_output_is_the_start_of_a_longer_one() {
+        let whole = shake256::<136>(&[b"abc"]);
+        assert_eq!(shake256::<1>(&[b"abc"]), whole[..1]);
+        assert_eq!(shake256::<33>(&[b"abc"]), whole[..33]);
+    }
+
     #[test]
     fn keccak_and_sha3_differ() {
-        assert_ne!(keccak256(b""), sha3_256(b""));
+        assert_ne!(keccak256(b""), sha3_256(&[]));
     }
 }

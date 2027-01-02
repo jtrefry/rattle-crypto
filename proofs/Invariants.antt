@@ -2,9 +2,13 @@
 
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use ◌≤◌
-from Rattle.crypto.crate.given use ct-ct_eq-given
-from native.List use length, take
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.crypto.crate.given use ct-ct_choose-given, ct-ct_eq-given, modular-add_scaled-given, modular-choose-given,
+  modular-impl-Modulus-N-mul-given, modular-shift_down-given, modular-subtract-given, poly1305-impl-Poly1305-update_padded-given
+from Rattle.crypto.specs use value
+from native.List use drop, length, take
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌↔◌
 from std.Path use ◌≡◌
 
@@ -14,4 +18,62 @@ ct-ct_eq = record {
   loop-index = λ now.
       now.index ≤ now.index-end × (now.index-end ≡ length now.left.now) × (length now.left.now ≡ length now.right.now)
       × ((now.diff ≡ 0) ↔ (take now.index now.left.now ≡ take now.index now.right.now));
+}
+
+-- `out` is as long as it was, and so far it has the bytes of the one that `flag` chooses.
+abbrev pub ct-ct_choose {𝓁} : (generics : _) → ct-ct_choose-given {𝓁, _} generics
+ct-ct_choose generics = record {
+  loop-index = λ now.
+      (length now.out ≡ generics.N)
+      × (now.flag ≡ true → take now.index now.out ≡ take now.index now.yes.now)
+      × (now.flag ≡ false → take now.index now.out ≡ take now.index now.no.now);
+}
+
+-- The number stays small enough to multiply.
+abbrev pub poly1305-impl-Poly1305-update_padded {𝓁} : poly1305-impl-Poly1305-update_padded-given {𝓁, _}
+poly1305-impl-Poly1305-update_padded = record {
+  loop-block = λ now. now.self.old.sum.high ≤ 4;
+}
+
+abbrev pub modular-choose {𝓁} : (generics : _) → modular-choose-given {𝓁, _} generics
+modular-choose generics = record {
+  loop-index = λ now.
+      (length now.out ≡ generics.N)
+      × (now.flag ≡ 1 → take now.index now.out ≡ take now.index now.a.now)
+      × (now.flag ≡ 0 → take now.index now.out ≡ take now.index now.b.now);
+}
+
+-- The limbs so far are the difference of the limbs so far, with a borrow from the next one.
+abbrev pub modular-subtract {𝓁} : (generics : _) → modular-subtract-given {𝓁, _} generics
+modular-subtract generics = record {
+  loop-index = λ now.
+      (length now.out ≡ generics.N)
+      × (value (take now.index now.out) + value (take now.index now.b.now)
+        ≡ value (take now.index now.a.now) + cond now.borrow 1 0 * 2 ^ (64 * now.index));
+}
+
+-- The limbs so far are the sum of the limbs so far, with a carry for the next one.
+abbrev pub modular-add_scaled {𝓁} : (generics : _) → modular-add_scaled-given {𝓁, _} generics
+modular-add_scaled generics = record {
+  loop-index = λ now.
+      (length now.out ≡ generics.N)
+      × (value (take now.index now.out) + now.carry * 2 ^ (64 * now.index)
+        ≡ value (take now.index now.a.now) + value (take now.index now.b.now) * now.c);
+}
+
+abbrev pub modular-shift_down {𝓁} : (generics : _) → modular-shift_down-given {𝓁, _} generics
+modular-shift_down generics = record {
+  loop-index = λ now.
+      (length now.out ≡ generics.N) × (take now.index now.out ≡ take now.index (drop 1 now.a.now ++ [ now.top ]));
+}
+
+-- So far the sum is the product with the limbs so far, divided by 2 ^ 64 for each of them, modulo `m`.
+abbrev pub modular-impl-Modulus-N-mul {𝓁} : (generics : _) → modular-impl-Modulus-N-mul-given {𝓁, _} generics
+modular-impl-Modulus-N-mul generics = record {
+  loop-index = λ now.
+      value now.a.now < value now.self.now.m
+      → (value now.sum + now.top * 2 ^ (64 * generics.N) < 2 * value now.self.now.m)
+        × ((times : ℕ)
+          × ((value now.sum + now.top * 2 ^ (64 * generics.N)) * 2 ^ (64 * now.index)
+            ≡ value now.a.now * value (take now.index now.b.now) + times * value now.self.now.m));
 }

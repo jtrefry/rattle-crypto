@@ -1,0 +1,67 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Poly1305 {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.crypto.crate.needs {𝓁} as needs
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Rattle.crypto.specs use poly1305_prime, three_words
+from native.Bits use bit_and-le_right, bit_and-mod-two-pow, bit_and-two-pow-sub-one, bit_and-zero
+from native.Nat use add-mul-mod_self_right
+from std.Bool use Bool, cond, false, true
+from std.Path use sym, ◌≡◌
+
+-- The product is the result, and a multiple of the modulus. Here `s` is a quarter of the multiplier's upper half.
+product : (a0 a1 a2 r0 s x0 y0 x1 y1 z1 c0 d0 c1 d1 e1 top : ℕ)
+    → x0 + c0 * 2 ^ 64 ≡ a0 * r0 + 0
+    → y0 + d0 * 2 ^ 64 ≡ a1 * (5 * s) + x0
+    → x1 + c1 * 2 ^ 64 ≡ a0 * (4 * s) + (c0 + d0)
+    → y1 + d1 * 2 ^ 64 ≡ a1 * r0 + x1
+    → z1 + e1 * 2 ^ 64 ≡ a2 * (5 * s) + y1
+    → top ≡ a2 * r0 + c1 + d1 + e1
+    → (a0 + a1 * 2 ^ 64 + a2 * 2 ^ 128) * (r0 + 4 * s * 2 ^ 64)
+        ≡ (y0 + z1 * 2 ^ 64 + top / 4 * 5 + top % 4 * 2 ^ 128) + (a1 * s + a2 * s * 2 ^ 64 + top / 4) * poly1305_prime
+product a0 a1 a2 r0 s x0 y0 x1 y1 z1 c0 d0 c1 d1 e1 top e0 e1' e2 e3 e4 et = omega
+
+-- The upper half of the mask is a multiple of 4.
+fours : (a : ℕ) → bit_and a 1152921487695413244 % 2 ^ 2 ≡ 0
+fours a = rw (bit_and-mod-two-pow 2 a 1152921487695413244) (bit_and-zero (a % 4))
+
+pub poly1305-clamp-invariant_of-result : needs.poly1305-clamp-invariant_of-result-goal
+poly1305-clamp-invariant_of-result k = record {
+  small = (omega (bit_and-le_right k.args.low 1152921487695413247),
+    omega (bit_and-le_right k.args.high 1152921487695413244));
+  fours = fours k.args.high;
+}
+
+-- The two carries at the end move what does not fit, and lose nothing.
+carried : (x z top low middle : ℕ) (first second : Bool)
+    → low + cond first (2 ^ 64) 0 ≡ x + top / 4 * 5 + 0
+    → middle + cond second (2 ^ 64) 0 ≡ z + 0 + cond first 1 0
+    → three_words low middle (top % 4 + cond second 1 0) ≡ x + z * 2 ^ 64 + top / 4 * 5 + top % 4 * 2 ^ 128
+carried x z top low middle false false e f = omega
+carried x z top low middle false true e f = omega
+carried x z top low middle true false e f = omega
+carried x z top low middle true true e f = omega
+
+pub poly1305-multiply-returns-clause-product : needs.poly1305-multiply-returns-clause-product-goal
+poly1305-multiply-returns-clause-product k =
+    let s = k.args.r.high / 4 in
+    let top = k.top.result in
+    let upper : k.args.r.high ≡ 4 * s = omega only k.ranges.r-invariant.fours in
+    let folded : k.folded.result ≡ 5 * s = omega only (k.folded.is, k.ranges.r-invariant.fours) in
+    let whole = product k.args.a.low k.args.a.middle k.args.a.high k.args.r.low s
+      k.carrying_mul-x0.result.0 k.carrying_mul-x0-2.result.0 k.carrying_mul-x1.result.0
+      k.carrying_mul-x1-2.result.0 k.carrying_mul-x1-3.result.0
+      k.carrying_mul-x0.result.1 k.carrying_mul-x0-2.result.1 k.carrying_mul-x1.result.1
+      k.carrying_mul-x1-2.result.1 k.carrying_mul-x1-3.result.1 top
+      k.carrying_mul-x0.ensures.value
+      (rw (← folded) k.carrying_mul-x0-2.ensures.value)
+      (rw (← upper) k.carrying_mul-x1.ensures.value)
+      k.carrying_mul-x1-2.ensures.value
+      (rw (← folded) k.carrying_mul-x1-3.ensures.value)
+      k.top.is in
+    let result = carried k.carrying_mul-x0-2.result.0 k.carrying_mul-x1-3.result.0 top
+      k.carrying_add-low.result.0 k.carrying_add-middle.result.0 k.carrying_add-low.result.1 k.carrying_add-middle.result.1
+      k.carrying_add-low.ensures.value k.carrying_add-middle.ensures.value in
+    rw (bit_and-two-pow-sub-one 2 top, result, upper, whole)
+      (sym (add-mul-mod_self_right _ (k.args.a.middle * s + k.args.a.high * s * 2 ^ 64 + top / 4) poly1305_prime))
