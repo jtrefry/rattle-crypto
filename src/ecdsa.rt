@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: MIT
+
+//! Checking ECDSA signatures on P-256 and P-384 (FIPS 186-5, SEC 1).
+//!
+//! Certificates and TLS use these. Everything here is public, so nothing has to
+//! take the same time for every input.
+
+use crate::hash::Hash;
+use crate::modular::{from_bytes, is_equal, Limbs};
+use crate::p256::P256;
+use crate::p384::P384;
+use crate::weierstrass::{below, Curve, Point};
+
+/// The curve of a public key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EcdsaCurve {
+    P256,
+    P384,
+}
+
+/// Whether `signature` is `public_key`'s signature over `message`.
+///
+/// The key is a byte `0x04` and then `x` and `y`, big-endian, as certificates
+/// have it. The signature is strict DER. A key off the curve, a number out of
+/// range, and any other encoding are all `false`. Both `s` and its negative
+/// pass, as the standard says, so do not use a signature as a unique id.
+pub fn verify_ecdsa(curve: EcdsaCurve, hash: Hash, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let [4, key @ ..] = public_key else {
+        return false;
+    };
+    match curve {
+        EcdsaCurve::P256 => verify(&P256, hash, key, message, signature),
+        EcdsaCurve::P384 => verify(&P384, hash, key, message, signature),
+    }
+}
+
+/// The same for any curve. The key is `x` then `y`.
+pub(crate) fn verify<const N: usize>(
+    curve: &Curve<N>,
+    hash: Hash,
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    let (Some(key), Some((r, s))) = (curve.public(public_key), parse(curve, signature)) else {
+        return false;
+    };
+    let order = &curve.order;
+    let z = order.enter(&hashed(curve, hash, message));
+    let inverse = order.invert(&order.enter(&s));
+    let u1 = order.leave(&order.mul(&z, &inverse));
+    let u2 = order.leave(&order.mul(&order.enter(&r), &inverse));
+    let point: Point<N> = curve.combine(&u1, &curve.generator, &u2, &key);
+    match curve.affine(&point) {
+        // The field is wider than the group, so `x` may need one subtraction.
+        Some((x, _)) => is_equal(&order.reduce(&x, 0), &r) == 1,
+        None => false,
+    }
+}
+
+/// The hash of a message as a number below the order. Of a hash that is longer
+/// than the order, the standard takes as many bits as the order has, from the
+/// left. Both orders are more than half of what `N` limbs hold, so one
+/// subtraction is enough.
+pub(crate) fn hashed<const N: usize>(curve: &Curve<N>, hash: Hash, message: &[u8]) -> Limbs<N> {
+    let digest = hash.digest(message);
+    let bytes = digest.as_slice();
+    curve.order.reduce(&from_bytes(bytes.get(..N.saturating_mul(8)).unwrap_or(bytes)), 0)
+}
+
+/// `r` and `s` from `SEQUENCE { INTEGER, INTEGER }`, with nothing after it.
+fn parse<const N: usize>(curve: &Curve<N>, signature: &[u8]) -> Option<(Limbs<N>, Limbs<N>)> {
+    let (body, rest) = element(signature, 0x30)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let (r, rest) = element(body, 0x02)?;
+    let (s, rest) = element(rest, 0x02)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    Some((integer(curve, r)?, integer(curve, s)?))
+}
+
+/// The contents of one DER element with this tag, and what follows it. Two
+/// 49-byte integers fit in a one-byte length, so no other form is allowed.
+fn element(bytes: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+    let (head, rest) = bytes.split_at_checked(2)?;
+    if head[0] != tag || head[1] >= 0x80 {
+        return None;
+    }
+    rest.split_at_checked(usize::from(head[1]))
+}
+
+/// A DER integer from 1 to the group order less 1, in its shortest form. Zero
+/// needs no check of its own: its shortest form is one zero byte, which the
+/// rule about leading zeros refuses.
+fn integer<const N: usize>(curve: &Curve<N>, bytes: &[u8]) -> Option<Limbs<N>> {
+    let digits = match bytes {
+        // A leading zero is allowed only where the number would look negative.
+        [0, rest @ ..] => {
+            if *rest.first()? < 0x80 {
+                return None;
+            }
+            rest
+        }
+        [first, ..] if *first < 0x80 => bytes,
+        _ => return None,
+    };
+    if digits.len() > N.saturating_mul(8) {
+        return None;
+    }
+    let value = from_bytes(digits);
+    if below(&value, &curve.order) { Some(value) } else { None }
+}
+
+/// `SEQUENCE { INTEGER r, INTEGER s }` for a signature with two numbers of 32
+/// bytes each.
+pub(crate) fn encode(numbers: &[u8; 64]) -> Vec<u8> {
+    let mut out = vec![0x30, 0];
+    for number in numbers.chunks(32) {
+        let zeros = number.iter().take(31).take_while(|byte| **byte == 0).count();
+        let digits = number.get(zeros..).unwrap_or(&[]);
+        let high = digits.first().map_or(false, |byte| *byte >= 0x80);
+        out.push(0x02);
+        out.push((digits.len() as u8).wrapping_add(high as u8));
+        if high {
+            out.push(0);
+        }
+        out.extend_from_slice(digits);
+    }
+    let len = out.len().saturating_sub(2) as u8;
+    if let Some(slot) = out.get_mut(1) {
+        *slot = len;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modular::{small, subtract, write_bytes};
+    use crate::test_util::{answers, from_hex, hash_of};
+
+    fn wycheproof(curve: EcdsaCurve, text: &'static str) {
+        for [bits, public, message, signature, valid] in answers(text) {
+            let hash = hash_of(bits.parse().unwrap());
+            let found = verify_ecdsa(curve, hash, &from_hex(public), &from_hex(message), &from_hex(signature));
+            assert_eq!(found, valid == "1", "{message} {signature}");
+        }
+    }
+
+    #[test]
+    fn wycheproof_p384() {
+        wycheproof(EcdsaCurve::P384, include_str!("answers/ecdsa_p384.txt"));
+    }
+
+    #[test]
+    fn wycheproof_p256_with_a_longer_hash() {
+        wycheproof(EcdsaCurve::P256, include_str!("answers/ecdsa_p256_sha512.txt"));
+    }
+
+    #[test]
+    fn a_change_anywhere_is_refused() {
+        for (curve, text) in [
+            (EcdsaCurve::P384, include_str!("answers/ecdsa_p384.txt")),
+            (EcdsaCurve::P256, include_str!("answers/ecdsa_p256_sha512.txt")),
+        ] {
+            let all = answers(text);
+            let [bits, public, message, signature, _] =
+                all.iter().find(|row| row[4] == "1" && !row[2].is_empty()).unwrap();
+            let hash = hash_of(bits.parse().unwrap());
+            let (public, message, signature) = (from_hex(public), from_hex(message), from_hex(signature));
+            assert!(verify_ecdsa(curve, hash, &public, &message, &signature));
+            for at in 0..signature.len() {
+                let mut other = signature.clone();
+                other[at] ^= 1;
+                assert!(!verify_ecdsa(curve, hash, &public, &message, &other), "byte {at}");
+            }
+            for at in 0..public.len() {
+                let mut other = public.clone();
+                other[at] ^= 1;
+                assert!(!verify_ecdsa(curve, hash, &other, &message, &signature), "key byte {at}");
+            }
+            let mut other = message.clone();
+            other[0] ^= 1;
+            assert!(!verify_ecdsa(curve, hash, &public, &other, &signature));
+            for other in [Hash::Sha256, Hash::Sha384, Hash::Sha512] {
+                assert_eq!(verify_ecdsa(curve, other, &public, &message, &signature), other == hash);
+            }
+            assert!(!verify_ecdsa(curve, hash, &public[1..], &message, &signature));
+            assert!(!verify_ecdsa(curve, hash, &[], &message, &signature));
+        }
+        assert!(!verify_ecdsa(EcdsaCurve::P384, Hash::Sha256, &[4; 65], b"", b""));
+    }
+
+    #[test]
+    fn only_the_shortest_der_is_read() {
+        assert_eq!(parse(&P256, &from_hex("3006020101020102")), Some((small(1), small(2))));
+        assert_eq!(parse(&P384, &from_hex("3006020101020102")), Some((small(1), small(2))));
+        for bad in [
+            "", "30", "3000", "3006020101020102ff", "300702010102020002", "30070202000102010a",
+            "3006020100020102", "3006020101020100", "3006020181020102", "300502010102", "3106020101020102",
+            "308106020101020102", "3006030101020102", "30080201010201020000", "300402000200", "30050200020102",
+            "30050201010200",
+        ] {
+            assert_eq!(parse(&P256, &from_hex(bad)), None, "{bad}");
+        }
+        // The order itself is out of range, and one less is not.
+        let (last, _) = subtract(&P256.order.m, &small(1));
+        for (value, fits) in [(P256.order.m, false), (last, true)] {
+            let mut der = [0u8; 33];
+            write_bytes(&value, &mut der);
+            assert_eq!(integer(&P256, &der).is_some(), fits);
+        }
+        // 34 bytes never fit.
+        assert_eq!(integer(&P256, &[1; 34]), None);
+        assert_eq!(integer(&P256, &[1; 33]), None);
+    }
+
+    #[test]
+    fn what_is_encoded_is_the_shortest_der() {
+        let mut numbers = [0u8; 64];
+        numbers[31] = 1;
+        numbers[63] = 0x80;
+        assert_eq!(encode(&numbers), from_hex("300702010102020080"));
+        for (first, second) in [([0x7f; 32], [0x80; 32]), ([0xa0; 32], [0x11; 32])] {
+            numbers[..32].copy_from_slice(&first);
+            numbers[32..].copy_from_slice(&second);
+            let (r, s) = parse(&P256, &encode(&numbers)).unwrap();
+            assert_eq!((r, s), (from_bytes(&first), from_bytes(&second)));
+        }
+        numbers = [0; 64];
+        numbers[20] = 0xff;
+        numbers[40] = 0x7f;
+        let (r, s) = parse(&P256, &encode(&numbers)).unwrap();
+        assert_eq!((r, s), (from_bytes(&numbers[..32]), from_bytes(&numbers[32..])));
+    }
+}

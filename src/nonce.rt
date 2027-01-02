@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: MIT
+
+//! The secret number that each ECDSA signature needs, as RFC 6979 makes it.
+//!
+//! Whoever learns one of these numbers, or sees the same one in two signatures,
+//! can work out the private key. So they don't come from a source of random
+//! numbers, which could fail without anybody noticing. They are made from the
+//! private key and the message, with HMAC-SHA-256 (section 3.2).
+
+use crate::hmac::hmac_sha256;
+use crate::modular::{from_bytes, is_zero, Limbs, Modulus};
+use crate::weierstrass::{below, join};
+use crate::wipe::wipe_bytes;
+
+pub(crate) struct Nonces {
+    key: [u8; 32],
+    value: [u8; 32],
+}
+
+impl Nonces {
+    /// `hash` is the message's hash as a number below the order.
+    pub fn new(secret: &Limbs<4>, hash: &Limbs<4>) -> Nonces {
+        let mut nonces = Nonces { key: [0; 32], value: [1; 32] };
+        let mut seed = [0u8; 64];
+        join(secret, hash, &mut seed);
+        nonces.mix(0, &seed);
+        nonces.mix(1, &seed);
+        wipe_bytes(&mut seed);
+        nonces
+    }
+
+    fn mix(&mut self, step: u8, seed: &[u8]) {
+        let mut data = Vec::with_capacity(33 + 64);
+        data.extend_from_slice(&self.value);
+        data.push(step);
+        data.extend_from_slice(seed);
+        self.key = hmac_sha256(&self.key, &data);
+        self.value = hmac_sha256(&self.key, &self.value);
+        wipe_bytes(&mut data);
+    }
+
+    /// The next candidate from 1 to the order less 1.
+    pub fn next(&mut self, order: &Modulus<4>) -> Limbs<4> {
+        loop {
+            self.value = hmac_sha256(&self.key, &self.value);
+            let nonce = from_bytes(&self.value);
+            // Step 3.2.h: ready for another candidate, if this one is refused.
+            self.mix(0, &[]);
+            // This reveals only that a candidate was thrown away, never its value.
+            if below(&nonce, order) && is_zero(&nonce) == 0 {
+                return nonce;
+            }
+        }
+    }
+}
+
+impl Drop for Nonces {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.key);
+        wipe_bytes(&mut self.value);
+    }
+}

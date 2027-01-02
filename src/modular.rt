@@ -249,11 +249,16 @@ impl<const N: usize> Modulus<N> {
     /// `a` to a public power.
     pub fn pow(&self, a: &Limbs<N>, exponent: &[u64]) -> Limbs<N> {
         let mut out = self.one;
+        let mut started = false;
         for limb in exponent.iter().rev() {
             for place in (0..64u32).rev() {
-                out = self.mul(&out, &out);
+                // There is nothing to square before the first bit that is set.
+                if started {
+                    out = self.mul(&out, &out);
+                }
                 if (*limb >> (place % 64)) & 1 == 1 {
                     out = self.mul(&out, a);
+                    started = true;
                 }
             }
         }

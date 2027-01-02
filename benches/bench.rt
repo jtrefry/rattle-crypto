@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use crypto::{
     ct_eq, hmac_sha256, keccak256, mlkem768_encapsulate, pbkdf2_sha256, recover_secp256k1, sha256, sha384, verify_p256,
-    AeadKey, MlKem768, SigningKey,
+    AeadKey, MlKem768, P256Key, SigningKey, X25519Key,
 };
 
 const ROUNDS: u32 = 7;
@@ -87,6 +87,21 @@ fn main() {
         let signed = key.sign(&hash);
         measure("recover_secp256k1", 10, 64, || {
             black_box(recover_secp256k1(black_box(&hash), &signed.bytes, signed.odd));
+        });
+    }
+    measure("x25519_new", 100, 32, || {
+        black_box(X25519Key::new(black_box(&[5; 32])).public()[0]);
+    });
+    let (key, other) = (X25519Key::new(&[5; 32]), X25519Key::new(&[6; 32]));
+    measure("x25519_agree", 100, 32, || {
+        black_box(key.agree(black_box(other.public())));
+    });
+    if let Some(key) = P256Key::new(&[5; 32]) {
+        measure("p256_agree", 10, 32, || {
+            black_box(key.agree(black_box(key.public())));
+        });
+        measure("p256_sign", 10, 32, || {
+            black_box(key.sign(black_box(b"a message")));
         });
     }
     // The generator of P-256 is a valid public key.

@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: MIT
+
+//! The points of P-256 and P-384, whose curves are `y^2 = x^3 - 3x + b`.
+//!
+//! Points are projective and added with the complete formulas of Renes,
+//! Costello, and Batina (2015, algorithms 4 and 6), which have no special cases,
+//! so the identity, and opposite and equal points, all take the same path. There
+//! is no input that could take a path that no test has taken.
+
+use crate::modular::{choose, from_bytes, is_equal, is_zero, subtract, write_bytes, Limbs, Modulus};
+use crate::wipe::wipe_lanes;
+
+/// A curve, and the point that its group starts from. Numbers other than the two
+/// moduli are in Montgomery form.
+pub(crate) struct Curve<const N: usize> {
+    pub field: Modulus<N>,
+    /// How many points there are, which is a prime.
+    pub order: Modulus<N>,
+    pub b: Limbs<N>,
+    pub generator: Point<N>,
+}
+
+/// A projective point with coordinates in Montgomery form. `z` is zero only
+/// for the identity.
+#[derive(Clone, Copy)]
+pub(crate) struct Point<const N: usize> {
+    pub x: Limbs<N>,
+    pub y: Limbs<N>,
+    pub z: Limbs<N>,
+}
+
+impl<const N: usize> Point<N> {
+    /// `a` if `flag` is 1, and `b` if it is 0.
+    fn choose(flag: u64, a: &Point<N>, b: &Point<N>) -> Point<N> {
+        Point { x: choose(flag, &a.x, &b.x), y: choose(flag, &a.y, &b.y), z: choose(flag, &a.z, &b.z) }
+    }
+
+    pub fn wipe(&mut self) {
+        wipe_lanes(&mut self.x);
+        wipe_lanes(&mut self.y);
+        wipe_lanes(&mut self.z);
+    }
+}
+
+/// Whether a number is below a modulus.
+pub(crate) fn below<const N: usize>(value: &Limbs<N>, modulus: &Modulus<N>) -> bool {
+    subtract(value, &modulus.m).1 == 1
+}
+
+impl<const N: usize> Curve<N> {
+    pub fn identity(&self) -> Point<N> {
+        Point { x: [0; N], y: self.field.one, z: [0; N] }
+    }
+
+    /// A public key from `x` and then `y`, big-endian, if both are in range and
+    /// on the curve. The curve's cofactor is 1, so every such point is in the
+    /// group.
+    pub fn public(&self, bytes: &[u8]) -> Option<Point<N>> {
+        if bytes.len() / 16 != N || bytes.len() % 16 != 0 {
+            return None;
+        }
+        let (x, y) = bytes.split_at_checked(bytes.len() / 2)?;
+        let (x, y) = (from_bytes(x), from_bytes(y));
+        if !below(&x, &self.field) || !below(&y, &self.field) {
+            return None;
+        }
+        let f = &self.field;
+        let (x, y) = (f.enter(&x), f.enter(&y));
+        let cube = f.mul(&f.mul(&x, &x), &x);
+        let right = f.add(&f.sub(&cube, &self.triple(&x)), &self.b);
+        if is_equal(&f.mul(&y, &y), &right) == 0 {
+            return None;
+        }
+        Some(Point { x, y, z: f.one })
+    }
+
+    /// `p + q`, for any two points.
+    pub fn add(&self, p: &Point<N>, q: &Point<N>) -> Point<N> {
+        let f = &self.field;
+        let xx = f.mul(&p.x, &q.x);
+        let yy = f.mul(&p.y, &q.y);
+        let zz = f.mul(&p.z, &q.z);
+        // (a + b)(c + d) - ac - bd
+        let cross = |a: &Limbs<N>, b: &Limbs<N>, c: &Limbs<N>, d: &Limbs<N>, ac: &Limbs<N>, bd: &Limbs<N>| {
+            f.sub(&f.mul(&f.add(a, b), &f.add(c, d)), &f.add(ac, bd))
+        };
+        let xy = cross(&p.x, &p.y, &q.x, &q.y, &xx, &yy);
+        let yz = cross(&p.y, &p.z, &q.y, &q.z, &yy, &zz);
+        let xz = cross(&p.x, &p.z, &q.x, &q.z, &xx, &zz);
+        let zz3 = self.triple(&zz);
+        // 3(xz - b*zz)
+        let shift = self.triple(&f.sub(&xz, &f.mul(&self.b, &zz)));
+        // 3(b*xz - xx - 3zz)
+        let slope = self.triple(&f.sub(&f.sub(&f.mul(&self.b, &xz), &xx), &zz3));
+        // 3(xx - zz)
+        let spread = f.sub(&self.triple(&xx), &zz3);
+        let sum = f.add(&yy, &shift);
+        let difference = f.sub(&yy, &shift);
+        Point {
+            x: f.sub(&f.mul(&xy, &sum), &f.mul(&yz, &slope)),
+            y: f.add(&f.mul(&difference, &sum), &f.mul(&spread, &slope)),
+            z: f.add(&f.mul(&yz, &difference), &f.mul(&xy, &spread)),
+        }
+    }
+
+    /// `p + p`, for any point: `add` with fewer multiplications.
+    pub fn double(&self, p: &Point<N>) -> Point<N> {
+        let f = &self.field;
+        let twice = |a: &Limbs<N>| f.add(a, a);
+        let xx = f.mul(&p.x, &p.x);
+        let yy = f.mul(&p.y, &p.y);
+        let zz = f.mul(&p.z, &p.z);
+        let xy = twice(&f.mul(&p.x, &p.y));
+        let yz = twice(&f.mul(&p.y, &p.z));
+        let xz = twice(&f.mul(&p.x, &p.z));
+        let zz3 = self.triple(&zz);
+        let shift = self.triple(&f.sub(&xz, &f.mul(&self.b, &zz)));
+        let slope = self.triple(&f.sub(&f.sub(&f.mul(&self.b, &xz), &xx), &zz3));
+        let spread = f.sub(&self.triple(&xx), &zz3);
+        let sum = f.add(&yy, &shift);
+        let difference = f.sub(&yy, &shift);
+        Point {
+            x: f.sub(&f.mul(&xy, &sum), &f.mul(&yz, &slope)),
+            y: f.add(&f.mul(&difference, &sum), &f.mul(&spread, &slope)),
+            z: twice(&twice(&f.mul(&yz, &yy))),
+        }
+    }
+
+    fn triple(&self, a: &Limbs<N>) -> Limbs<N> {
+        self.field.add(&self.field.add(a, a), a)
+    }
+
+    /// `scalar * p`, with the same work for every scalar and point.
+    ///
+    /// It takes four bits of the scalar at a time. All sixteen multiples of `p`
+    /// are read each time, and the right one is kept by mask, so the memory that
+    /// is read does not depend on the scalar.
+    pub fn multiply(&self, scalar: &Limbs<N>, p: &Point<N>) -> Point<N> {
+        let mut table = [self.identity(); 16];
+        let mut multiple = self.identity();
+        for entry in table.iter_mut() {
+            *entry = multiple;
+            multiple = self.add(&multiple, p);
+        }
+        let mut out = self.identity();
+        for limb in scalar.iter().rev() {
+            let mut left = *limb;
+            for _ in 0..16 {
+                for _ in 0..4 {
+                    out = self.double(&out);
+                }
+                let digit = left >> 60;
+                left <<= 4;
+                let mut chosen = self.identity();
+                let mut at = 0u64;
+                for entry in table.iter() {
+                    chosen = Point::choose(is_same(at, digit), entry, &chosen);
+                    at = at.wrapping_add(1);
+                }
+                out = self.add(&out, &chosen);
+                chosen.wipe();
+            }
+        }
+        for entry in table.iter_mut() {
+            entry.wipe();
+        }
+        out
+    }
+
+    /// `u * p + v * q`, sharing the doublings. The scalars are public.
+    pub fn combine(&self, u: &Limbs<N>, p: &Point<N>, v: &Limbs<N>, q: &Point<N>) -> Point<N> {
+        let both = self.add(p, q);
+        let mut out = self.identity();
+        for (u, v) in u.iter().zip(v).rev() {
+            for place in (0..64u32).rev() {
+                out = self.double(&out);
+                match ((*u >> (place % 64)) & 1 == 1, (*v >> (place % 64)) & 1 == 1) {
+                    (true, true) => out = self.add(&out, &both),
+                    (true, false) => out = self.add(&out, p),
+                    (false, true) => out = self.add(&out, q),
+                    (false, false) => {}
+                }
+            }
+        }
+        out
+    }
+
+    /// Plain coordinates, or `None` for the identity.
+    pub fn affine(&self, p: &Point<N>) -> Option<(Limbs<N>, Limbs<N>)> {
+        if is_zero(&p.z) == 1 {
+            return None;
+        }
+        let f = &self.field;
+        let inverse = f.invert(&p.z);
+        Some((f.leave(&f.mul(&p.x, &inverse)), f.leave(&f.mul(&p.y, &inverse))))
+    }
+
+    /// 1 to the group order less 1, from `8 * N` big-endian bytes.
+    pub fn scalar(&self, bytes: &[u8]) -> Option<Limbs<N>> {
+        if bytes.len() / 8 != N || bytes.len() % 8 != 0 {
+            return None;
+        }
+        let value = from_bytes(bytes);
+        if below(&value, &self.order) && is_zero(&value) == 0 { Some(value) } else { None }
+    }
+}
+
+/// 1 if `a` and `b` are the same, and 0 if not. Both are below `2^63`.
+fn is_same(a: u64, b: u64) -> u64 {
+    (a ^ b).wrapping_sub(1) >> 63
+}
+
+/// Two numbers, big-endian, each in one half of `out`.
+pub(crate) fn join<const N: usize>(first: &Limbs<N>, second: &Limbs<N>, out: &mut [u8]) {
+    if let Some((start, end)) = out.split_at_mut_checked(out.len() / 2) {
+        write_bytes(first, start);
+        write_bytes(second, end);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::modular::small;
+
+    /// What must be true of each curve. `b`, `x` and `y` are the numbers as the
+    /// standard gives them, and `root` is `(p + 1) / 4`.
+    pub(crate) fn check_curve<const N: usize>(curve: &Curve<N>, b: &Limbs<N>, x: &Limbs<N>, y: &Limbs<N>, root: &Limbs<N>) {
+        let (f, zero) = (&curve.field, [0u64; N]);
+        for m in [&curve.field, &curve.order] {
+            assert_eq!(m.m[0].wrapping_mul(m.inv), u64::MAX);
+            let (last, _) = subtract(&m.m, &small(1));
+            assert_eq!(m.add(&last, &small(1)), zero);
+            assert_eq!(m.sub(&zero, &small(1)), last);
+            assert_eq!(m.neg(&zero), zero);
+            assert_eq!(m.enter(&small(1)), m.one);
+            let wide = m.enter(&last);
+            assert_eq!(m.leave(&m.mul(&wide, &wide)), small(1));
+            assert_eq!(m.mul(&wide, &m.invert(&wide)), m.one);
+        }
+        let g = &curve.generator;
+        assert_eq!((f.enter(b), f.enter(x), f.enter(y)), (curve.b, g.x, g.y));
+        assert_eq!(g.z, f.one);
+
+        let bytes = |x: &Limbs<N>, y: &Limbs<N>| {
+            let mut out = vec![0u8; 16 * N];
+            join(x, y, &mut out);
+            out
+        };
+        assert!(curve.public(&bytes(x, y)).is_some());
+        assert!(curve.public(&bytes(y, x)).is_none());
+        assert!(curve.public(&bytes(&zero, &zero)).is_none());
+        assert!(curve.public(&bytes(x, y)[1..]).is_none());
+        assert!(curve.public(&[&bytes(x, y)[..], &[0]].concat()).is_none());
+        // The point with x = 0 is on the curve; x = p is the same point
+        // written out of range.
+        let zero_y = f.leave(&f.pow(&curve.b, root));
+        assert!(curve.public(&bytes(&zero, &zero_y)).is_some());
+        assert!(curve.public(&bytes(&f.m, &zero_y)).is_none());
+        // And a y written out of range.
+        assert!(curve.public(&bytes(x, &[u64::MAX; N])).is_none());
+
+        let none = curve.identity();
+        let at = |p: &Point<N>| curve.affine(p);
+        assert_eq!(at(g), Some((*x, *y)));
+        assert_eq!(at(&curve.add(g, &none)), at(g));
+        assert_eq!(at(&curve.add(&none, g)), at(g));
+        assert!(at(&curve.add(&none, &none)).is_none());
+        assert!(at(&curve.double(&none)).is_none());
+        let minus = Point { x: g.x, y: f.neg(&g.y), z: g.z };
+        assert!(at(&curve.add(g, &minus)).is_none());
+
+        // Every way to the same multiple gives the same point.
+        let mut sum = none;
+        for times in 0..40u64 {
+            let scalar = small(times);
+            assert_eq!(at(&curve.multiply(&scalar, g)), at(&sum));
+            assert_eq!(at(&curve.combine(&scalar, g, &small(0), g)), at(&sum));
+            assert_eq!(at(&curve.combine(&small(times / 3), g, &small(times - times / 3), g)), at(&sum));
+            assert_eq!(at(&curve.double(&sum)), at(&curve.add(&sum, &sum)));
+            sum = curve.add(&sum, g);
+        }
+        assert!(at(&curve.multiply(&curve.order.m, g)).is_none());
+        assert!(at(&curve.combine(&curve.order.m, g, &curve.order.m, g)).is_none());
+        let (last, _) = subtract(&curve.order.m, &small(1));
+        assert_eq!(at(&curve.multiply(&last, g)), at(&minus));
+
+        for (bytes, allowed) in [(curve.order.m, false), (last, true), (zero, false), ([u64::MAX; N], false), (small(1), true)] {
+            let mut out = vec![0u8; 8 * N];
+            write_bytes(&bytes, &mut out);
+            assert_eq!(curve.scalar(&out), if allowed { Some(bytes) } else { None });
+            assert!(curve.scalar(&out[1..]).is_none());
+        }
+    }
+
+    #[test]
+    fn same_numbers() {
+        for a in 0..16u64 {
+            for b in 0..16u64 {
+                assert_eq!(is_same(a, b), u64::from(a == b));
+            }
+        }
+    }
+}

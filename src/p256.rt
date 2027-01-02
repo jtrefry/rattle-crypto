@@ -1,41 +1,38 @@
 // SPDX-License-Identifier: MIT
 
-//! ECDSA verification on P-256 with SHA-256 (FIPS 186-5, SEC 1).
+//! P-256 (SP 800-186): checking signatures, making them, and agreeing on a secret.
 //!
-//! This is the signature passkeys make, which WebAuthn calls ES256. It only
-//! verifies: there is no private key here, and every input is public. Points
-//! are projective and added with the complete formulas of Renes, Costello,
-//! and Batina (2015) for `a = -3`, which have no special cases, so doubling,
-//! the identity, and opposite points all take the same path.
+//! Passkeys sign with this curve, which WebAuthn calls ES256, and so do most
+//! websites. What works with a private key does the same work for every key.
 
-use crate::modular::{bit, from_bytes, is_equal, is_zero, subtract, Modulus};
-use crate::sha256::sha256;
+use crate::ecdsa::{encode, hashed, verify};
+use crate::hash::Hash;
+use crate::modular::{is_zero, write_bytes, Limbs, Modulus};
+use crate::nonce::Nonces;
+use crate::weierstrass::{join, Curve, Point};
+use crate::wipe::wipe_lanes;
 
-type Limbs = crate::modular::Limbs<4>;
-const ZERO: Limbs = [0; 4];
-
-/// The field prime, `2^256 - 2^224 + 2^192 + 2^96 - 1`.
-const FIELD: Modulus<4> = Modulus {
-    m: [0xffffffffffffffff, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001],
-    r2: [0x0000000000000003, 0xfffffffbffffffff, 0xfffffffffffffffe, 0x00000004fffffffd],
-    one: [0x0000000000000001, 0xffffffff00000000, 0xffffffffffffffff, 0x00000000fffffffe],
-    inv: 0x0000000000000001,
+pub(crate) const P256: Curve<4> = Curve {
+    // 2^256 - 2^224 + 2^192 + 2^96 - 1
+    field: Modulus {
+        m: [0xffffffffffffffff, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001],
+        r2: [0x0000000000000003, 0xfffffffbffffffff, 0xfffffffffffffffe, 0x00000004fffffffd],
+        one: [0x0000000000000001, 0xffffffff00000000, 0xffffffffffffffff, 0x00000000fffffffe],
+        inv: 0x0000000000000001,
+    },
+    order: Modulus {
+        m: [0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000],
+        r2: [0x83244c95be79eea2, 0x4699799c49bd6fa6, 0x2845b2392b6bec59, 0x66e12d94f3d95620],
+        one: [0x0c46353d039cdaaf, 0x4319055258e8617b, 0x0000000000000000, 0x00000000ffffffff],
+        inv: 0xccd1c8aaee00bc4f,
+    },
+    b: [0xd89cdf6229c4bddf, 0xacf005cd78843090, 0xe5a220abf7212ed6, 0xdc30061d04874834],
+    generator: Point {
+        x: [0x79e730d418a9143c, 0x75ba95fc5fedb601, 0x79fb732b77622510, 0x18905f76a53755c6],
+        y: [0xddf25357ce95560a, 0x8b4ab8e4ba19e45c, 0xd2e88688dd21f325, 0x8571ff1825885d85],
+        z: [0x0000000000000001, 0xffffffff00000000, 0xffffffffffffffff, 0x00000000fffffffe],
+    },
 };
-
-/// The group order.
-const ORDER: Modulus<4> = Modulus {
-    m: [0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000],
-    r2: [0x83244c95be79eea2, 0x4699799c49bd6fa6, 0x2845b2392b6bec59, 0x66e12d94f3d95620],
-    one: [0x0c46353d039cdaaf, 0x4319055258e8617b, 0x0000000000000000, 0x00000000ffffffff],
-    inv: 0xccd1c8aaee00bc4f,
-};
-
-/// The curve is `y^2 = x^3 - 3x + B`.
-const B: Limbs = [0x3bce3c3e27d2604b, 0x651d06b0cc53b0f6, 0xb3ebbd55769886bc, 0x5ac635d8aa3a93e7];
-
-/// The generator's coordinates.
-const GX: Limbs = [0xf4a13945d898c296, 0x77037d812deb33a0, 0xf8bce6e563a440f2, 0x6b17d1f2e12c4247];
-const GY: Limbs = [0xcbb6406837bf51f5, 0x2bce33576b315ece, 0x8ee7eb4a7c0f9e16, 0x4fe342e2fe1a7f9b];
 
 /// Whether `signature` is `public_key`'s signature over the SHA-256 hash of
 /// `message`.
@@ -45,194 +42,128 @@ const GY: Limbs = [0xcbb6406837bf51f5, 0x2bce33576b315ece, 0x8ee7eb4a7c0f9e16, 0
 /// range, and any other encoding are all `false`. Both `s` and its negative
 /// pass, as the standard says, so do not use a signature as a unique id.
 pub fn verify_p256(public_key: &[u8; 64], message: &[u8], signature: &[u8]) -> bool {
-    let Some(key) = Point::from_public(public_key) else {
-        return false;
-    };
-    let Some((r, s)) = parse(signature) else {
-        return false;
-    };
-    let z = ORDER.enter(&ORDER.reduce(&from_bytes(&sha256(message)), 0));
-    let inverse = ORDER.invert(&ORDER.enter(&s));
-    let u1 = ORDER.leave(&ORDER.mul(&z, &inverse));
-    let u2 = ORDER.leave(&ORDER.mul(&ORDER.enter(&r), &inverse));
-    match combine(&u1, &Point::generator(), &u2, &key).affine_x() {
-        // The field is wider than the group, so `x` may need one subtraction.
-        Some(x) => is_equal(&ORDER.reduce(&x, 0), &r) == 1,
-        None => false,
+    verify(&P256, Hash::Sha256, public_key, message, signature)
+}
+
+/// A private key. Dropping it wipes it on a best-effort basis; see the crate
+/// notes.
+///
+/// Use one key either to sign or to agree on secrets, and not for both.
+pub struct P256Key {
+    secret: Limbs<4>,
+    public: [u8; 65],
+}
+
+impl Drop for P256Key {
+    fn drop(&mut self) {
+        wipe_lanes(&mut self.secret);
     }
 }
 
-/// `r` and `s` from `SEQUENCE { INTEGER, INTEGER }`, with nothing after it.
-fn parse(signature: &[u8]) -> Option<(Limbs, Limbs)> {
-    let (body, rest) = element(signature, 0x30)?;
-    if !rest.is_empty() {
-        return None;
-    }
-    let (r, rest) = element(body, 0x02)?;
-    let (s, rest) = element(rest, 0x02)?;
-    if !rest.is_empty() {
-        return None;
-    }
-    Some((integer(r)?, integer(s)?))
-}
-
-/// The contents of one DER element with this tag, and what follows it. Two
-/// 33-byte integers fit in a one-byte length, so no other form is allowed.
-fn element(bytes: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
-    let (head, rest) = bytes.split_at_checked(2)?;
-    if head[0] != tag || head[1] >= 0x80 {
-        return None;
-    }
-    rest.split_at_checked(usize::from(head[1]))
-}
-
-/// A DER integer from 1 to the group order less 1, in its shortest form. Zero
-/// needs no check of its own: its shortest form is one zero byte, which the
-/// rule about leading zeros refuses.
-fn integer(bytes: &[u8]) -> Option<Limbs> {
-    let digits = match bytes {
-        // A leading zero is allowed only where the number would look negative.
-        [0, rest @ ..] => {
-            if *rest.first()? < 0x80 {
-                return None;
+impl P256Key {
+    /// A key from 32 big-endian bytes, or `None` for zero or a number at or
+    /// above the group order. Of random bytes, one in four billion is refused:
+    /// try again with others.
+    pub fn new(bytes: &[u8; 32]) -> Option<P256Key> {
+        let mut secret = P256.scalar(bytes)?;
+        let point = P256.affine(&P256.multiply(&secret, &P256.generator));
+        let key = point.map(|(x, y)| {
+            let mut public = [4u8; 65];
+            if let [_, rest @ ..] = &mut public {
+                join(&x, &y, rest);
             }
-            rest
-        }
-        [first, ..] if *first < 0x80 => bytes,
-        _ => return None,
-    };
-    let start = 32usize.checked_sub(digits.len())?;
-    let mut wide = [0u8; 32];
-    wide[start..].copy_from_slice(digits);
-    let value = from_bytes(&wide);
-    if below(&value, &ORDER) { Some(value) } else { None }
-}
-
-fn below(value: &Limbs, modulus: &Modulus<4>) -> bool {
-    subtract(value, &modulus.m).1 == 1
-}
-
-/// A projective point with coordinates in Montgomery form. `z` is zero only
-/// for the identity.
-#[derive(Clone, Copy)]
-struct Point {
-    x: Limbs,
-    y: Limbs,
-    z: Limbs,
-}
-
-impl Point {
-    fn identity() -> Point {
-        Point { x: ZERO, y: FIELD.one, z: ZERO }
+            P256Key { secret, public }
+        });
+        wipe_lanes(&mut secret);
+        key
     }
 
-    fn generator() -> Point {
-        Point { x: FIELD.enter(&GX), y: FIELD.enter(&GY), z: FIELD.one }
+    /// The public key: a byte `0x04`, then `x` and `y`, big-endian.
+    pub fn public(&self) -> &[u8; 65] {
+        &self.public
     }
 
-    /// A public key, if both coordinates are in range and on the curve. The
-    /// curve's cofactor is 1, so every such point is in the group.
-    fn from_public(bytes: &[u8; 64]) -> Option<Point> {
-        let mut half = [0u8; 32];
-        half.copy_from_slice(&bytes[..32]);
-        let x = from_bytes(&half);
-        half.copy_from_slice(&bytes[32..]);
-        let y = from_bytes(&half);
-        if !below(&x, &FIELD) || !below(&y, &FIELD) {
+    /// The secret that both sides share, from the other side's public key.
+    ///
+    /// The other key has the form that `public` gives. It is `None` for any other
+    /// form, and for a key off the curve, which could be made to find out the
+    /// private key.
+    pub fn agree(&self, other: &[u8]) -> Option<[u8; 32]> {
+        let [4, other @ ..] = other else {
             return None;
-        }
-        let f = &FIELD;
-        let (x, y) = (f.enter(&x), f.enter(&y));
-        let cube = f.mul(&f.mul(&x, &x), &x);
-        let right = f.add(&f.sub(&cube, &triple(&x)), &f.enter(&B));
-        if is_equal(&f.mul(&y, &y), &right) == 0 {
-            return None;
-        }
-        Some(Point { x, y, z: f.one })
-    }
-
-    /// `self + other`, for any two points.
-    fn add(&self, other: &Point) -> Point {
-        let f = &FIELD;
-        let b = f.enter(&B);
-        let xx = f.mul(&self.x, &other.x);
-        let yy = f.mul(&self.y, &other.y);
-        let zz = f.mul(&self.z, &other.z);
-        let cross = |a: &Limbs, b: &Limbs, c: &Limbs, d: &Limbs, ac: &Limbs, bd: &Limbs| {
-            f.sub(&f.mul(&f.add(a, b), &f.add(c, d)), &f.add(ac, bd))
         };
-        let xy = cross(&self.x, &self.y, &other.x, &other.y, &xx, &yy);
-        let yz = cross(&self.y, &self.z, &other.y, &other.z, &yy, &zz);
-        let xz = cross(&self.x, &self.z, &other.x, &other.z, &xx, &zz);
-        let zz3 = triple(&zz);
-        // 3(xz - b*zz)
-        let shift = triple(&f.sub(&xz, &f.mul(&b, &zz)));
-        // 3(b*xz - xx - 3zz)
-        let slope = triple(&f.sub(&f.sub(&f.mul(&b, &xz), &xx), &zz3));
-        // 3(xx - zz)
-        let spread = f.sub(&triple(&xx), &zz3);
-        let sum = f.add(&yy, &shift);
-        let difference = f.sub(&yy, &shift);
-        Point {
-            x: f.sub(&f.mul(&xy, &sum), &f.mul(&yz, &slope)),
-            y: f.add(&f.mul(&difference, &sum), &f.mul(&spread, &slope)),
-            z: f.add(&f.mul(&yz, &difference), &f.mul(&xy, &spread)),
-        }
+        let mut point = P256.multiply(&self.secret, &P256.public(other)?);
+        let shared = P256.affine(&point).map(|(mut x, mut y)| {
+            let mut out = [0u8; 32];
+            write_bytes(&x, &mut out);
+            wipe_lanes(&mut x);
+            wipe_lanes(&mut y);
+            out
+        });
+        point.wipe();
+        shared
     }
 
-    /// The plain `x` coordinate, or `None` for the identity.
-    fn affine_x(&self) -> Option<Limbs> {
-        if is_zero(&self.z) == 1 {
-            return None;
+    /// The signature over the SHA-256 hash of `message`, in DER. The same key and
+    /// message always give the same one.
+    pub fn sign(&self, message: &[u8]) -> Vec<u8> {
+        let order = &P256.order;
+        let hash = hashed(&P256, Hash::Sha256, message);
+        let z = order.enter(&hash);
+        let mut secret = order.enter(&self.secret);
+        let mut nonces = Nonces::new(&self.secret, &hash);
+        loop {
+            let mut nonce = nonces.next(order);
+            let point = P256.affine(&P256.multiply(&nonce, &P256.generator));
+            let mut inverse = order.invert(&order.enter(&nonce));
+            wipe_lanes(&mut nonce);
+            let Some((x, _)) = point else {
+                continue;
+            };
+            let r = order.reduce(&x, 0);
+            let product = order.mul(&order.enter(&r), &secret);
+            let s = order.leave(&order.mul(&inverse, &order.add(&z, &product)));
+            wipe_lanes(&mut inverse);
+            // The standard says to take another nonce if either is zero.
+            if is_zero(&r) == 1 || is_zero(&s) == 1 {
+                continue;
+            }
+            wipe_lanes(&mut secret);
+            let mut numbers = [0u8; 64];
+            join(&r, &s, &mut numbers);
+            return encode(&numbers);
         }
-        Some(FIELD.leave(&FIELD.mul(&self.x, &FIELD.invert(&self.z))))
     }
-}
-
-fn triple(a: &Limbs) -> Limbs {
-    FIELD.add(&FIELD.add(a, a), a)
-}
-
-/// `u * p + v * q`, sharing the doublings. The scalars are public.
-fn combine(u: &Limbs, p: &Point, v: &Limbs, q: &Point) -> Point {
-    let both = p.add(q);
-    let mut out = Point::identity();
-    for index in (0..256usize).rev() {
-        out = out.add(&out);
-        match (bit(u, index) == 1, bit(v, index) == 1) {
-            (true, true) => out = out.add(&both),
-            (true, false) => out = out.add(p),
-            (false, true) => out = out.add(q),
-            (false, false) => {}
-        }
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modular::write_bytes;
-    use crate::test_util::from_hex;
+    use crate::test_util::{answers, from_hex, hex};
     use crate::vectors::P256_WYCHEPROOF;
+    use crate::weierstrass::tests::check_curve;
 
-    fn key(text: &str) -> [u8; 64] {
-        let mut out = [0u8; 64];
+    fn array<const N: usize>(text: &str) -> [u8; N] {
+        let mut out = [0u8; N];
         out.copy_from_slice(&from_hex(text));
         out
     }
 
-    fn joined(x: &Limbs, y: &Limbs) -> [u8; 64] {
-        let mut out = [0u8; 64];
-        write_bytes(x, &mut out[..32]);
-        write_bytes(y, &mut out[32..]);
-        out
+    #[test]
+    fn the_curve_and_its_points() {
+        check_curve(
+            &P256,
+            &[0x3bce3c3e27d2604b, 0x651d06b0cc53b0f6, 0xb3ebbd55769886bc, 0x5ac635d8aa3a93e7],
+            &[0xf4a13945d898c296, 0x77037d812deb33a0, 0xf8bce6e563a440f2, 0x6b17d1f2e12c4247],
+            &[0xcbb6406837bf51f5, 0x2bce33576b315ece, 0x8ee7eb4a7c0f9e16, 0x4fe342e2fe1a7f9b],
+            &[0, 0x0000000040000000, 0x4000000000000000, 0x3fffffffc0000000],
+        );
     }
 
     #[test]
     fn wycheproof_signatures() {
         for (public, message, signature, valid) in P256_WYCHEPROOF.iter() {
-            let found = verify_p256(&key(public), &from_hex(message), &from_hex(signature));
+            let found = verify_p256(&array(public), &from_hex(message), &from_hex(signature));
             assert_eq!(found, *valid, "{message} {signature}");
         }
     }
@@ -241,7 +172,7 @@ mod tests {
     fn a_changed_message_key_or_signature_is_refused() {
         let (public, message, signature, _) =
             P256_WYCHEPROOF.iter().find(|(_, message, _, valid)| *valid && !message.is_empty()).unwrap();
-        let (public, message, signature) = (key(public), from_hex(message), from_hex(signature));
+        let (public, message, signature) = (array::<64>(public), from_hex(message), from_hex(signature));
         assert!(verify_p256(&public, &message, &signature));
         let mut other = message.clone();
         other[0] ^= 1;
@@ -259,69 +190,76 @@ mod tests {
     }
 
     #[test]
-    fn keys_off_the_curve_or_out_of_range_are_refused() {
-        assert!(Point::from_public(&joined(&GX, &GY)).is_some());
-        assert!(Point::from_public(&[0; 64]).is_none());
-        assert!(Point::from_public(&joined(&GY, &GX)).is_none());
-        // The point with x = 0 is on the curve; x = p is the same point
-        // written out of range.
-        let root = FIELD.leave(&FIELD.pow(
-            &FIELD.enter(&B),
-            &[0, 0x0000000040000000, 0x4000000000000000, 0x3fffffffc0000000],
-        ));
-        assert!(Point::from_public(&joined(&ZERO, &root)).is_some());
-        assert!(Point::from_public(&joined(&FIELD.m, &root)).is_none());
-        // And a y written out of range, for a point whose y is small enough.
-        assert!(Point::from_public(&joined(&GX, &[0xffffffffffffffff; 4])).is_none());
+    fn wycheproof_agreements() {
+        for [private, public, shared, allowed] in answers(include_str!("answers/p256_ecdh.txt")) {
+            let found = P256Key::new(&array(private)).unwrap().agree(&from_hex(public));
+            assert_eq!(found.map(|bytes| hex(&bytes)), if allowed == "1" { Some(shared.to_string()) } else { None });
+        }
+    }
+
+    // RFC 6979, appendix A.2.5, with SHA-256: the message, `r` and `s`.
+    const RFC6979: [(&str, &str, &str); 2] = [
+        (
+            "sample",
+            "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716",
+            "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
+        ),
+        (
+            "test",
+            "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367",
+            "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083",
+        ),
+    ];
+
+    #[test]
+    fn rfc6979_signatures() {
+        let key = P256Key::new(&array("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")).unwrap();
+        assert_eq!(
+            hex(key.public()),
+            "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
+        );
+        for (message, r, s) in RFC6979 {
+            let made = key.sign(message.as_bytes());
+            assert_eq!(made, encode(&array(&[r, s].concat())));
+            assert!(verify_p256(&array(&hex(&key.public()[1..])), message.as_bytes(), &made));
+        }
     }
 
     #[test]
-    fn only_the_shortest_der_is_read() {
-        assert_eq!(parse(&from_hex("3006020101020102")), Some(([1, 0, 0, 0], [2, 0, 0, 0])));
-        for bad in [
-            "", "30", "3000", "3006020101020102ff", "300702010102020002", "30070202000102010a",
-            "3006020100020102", "3006020101020100", "3006020181020102", "300502010102", "3106020101020102",
-            "308106020101020102", "3006030101020102", "30080201010201020000", "300402000200", "30050200020102",
-            "30050201010200",
-        ] {
-            assert_eq!(parse(&from_hex(bad)), None, "{bad}");
+    fn two_keys_agree_and_their_signatures_pass() {
+        for round in 1..20u8 {
+            let (one, two) = (P256Key::new(&[round; 32]).unwrap(), P256Key::new(&[round + 100; 32]).unwrap());
+            let shared = one.agree(two.public()).unwrap();
+            assert_eq!(two.agree(one.public()), Some(shared));
+            assert_ne!(one.agree(one.public()), Some(shared));
+            let message = vec![round; round as usize * 7];
+            let made = one.sign(&message);
+            let mut public = [0u8; 64];
+            public.copy_from_slice(&one.public()[1..]);
+            assert!(verify_p256(&public, &message, &made));
+            public.copy_from_slice(&two.public()[1..]);
+            assert!(!verify_p256(&public, &message, &made));
         }
-        // The order itself is out of range, and one less is not.
-        let (last, _) = subtract(&ORDER.m, &[1, 0, 0, 0]);
-        for (value, fits) in [(ORDER.m, false), (last, true)] {
-            let mut der = [0u8; 33];
-            write_bytes(&value, &mut der);
-            assert_eq!(integer(&der).is_some(), fits);
-        }
-        // 34 bytes never fit.
-        assert_eq!(integer(&[1; 34]), None);
     }
 
     #[test]
-    fn addition_covers_the_identity_and_opposite_points() {
-        let g = Point::generator();
-        let zero = Point::identity();
-        assert_eq!(g.add(&zero).affine_x(), Some(GX));
-        assert_eq!(zero.add(&g).affine_x(), Some(GX));
-        assert!(zero.add(&zero).affine_x().is_none());
-        let minus = Point { x: g.x, y: FIELD.neg(&g.y), z: g.z };
-        assert!(g.add(&minus).affine_x().is_none());
-        let three = combine(&[3, 0, 0, 0], &g, &ZERO, &g);
-        assert_eq!(three.affine_x(), g.add(&g).add(&g).affine_x());
-        assert_eq!(combine(&[1, 0, 0, 0], &g, &[2, 0, 0, 0], &g).affine_x(), three.affine_x());
-        assert!(combine(&ORDER.m, &g, &ZERO, &g).affine_x().is_none());
-    }
-
-    #[test]
-    fn arithmetic_wraps_at_both_moduli() {
-        for m in [&FIELD, &ORDER] {
-            let (last, _) = subtract(&m.m, &[1, 0, 0, 0]);
-            assert_eq!(m.add(&last, &[1, 0, 0, 0]), ZERO);
-            assert_eq!(m.sub(&ZERO, &[1, 0, 0, 0]), last);
-            assert_eq!(m.enter(&[1, 0, 0, 0]), m.one);
-            let wide = m.enter(&last);
-            assert_eq!(m.leave(&m.mul(&wide, &wide)), [1, 0, 0, 0]);
-            assert_eq!(m.mul(&wide, &m.invert(&wide)), m.one);
+    fn keys_outside_the_group_are_refused() {
+        let mut order = [0u8; 32];
+        write_bytes(&P256.order.m, &mut order);
+        assert!(P256Key::new(&[0; 32]).is_none());
+        assert!(P256Key::new(&order).is_none());
+        assert!(P256Key::new(&[0xff; 32]).is_none());
+        order[31] -= 1;
+        assert!(P256Key::new(&order).is_some());
+        let key = P256Key::new(&[1; 32]).unwrap();
+        let mut other = *key.public();
+        assert!(key.agree(&other).is_some());
+        for form in [0u8, 2, 3, 5, 6] {
+            other[0] = form;
+            assert!(key.agree(&other).is_none());
         }
+        assert!(key.agree(&[]).is_none());
+        assert!(key.agree(&key.public()[..64]).is_none());
+        assert!(key.agree(&[2; 33]).is_none());
     }
 }

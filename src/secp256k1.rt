@@ -9,9 +9,9 @@
 //! visits all 256 bits and picks each result by mask. Nonces come from
 //! RFC 6979, so signing needs no random source.
 
-use crate::hmac::hmac_sha256;
 use crate::modular::{bit, choose, from_bytes, is_equal, is_zero, subtract, write_bytes, Modulus};
-use crate::wipe::{wipe_bytes, wipe_lanes};
+use crate::nonce::Nonces;
+use crate::wipe::wipe_lanes;
 
 type Limbs = crate::modular::Limbs<4>;
 const ZERO: Limbs = [0; 4];
@@ -80,7 +80,7 @@ impl SigningKey {
         let mut secret = ORDER.enter(&self.secret);
         let mut nonces = Nonces::new(&self.secret, &ORDER.leave(&z));
         loop {
-            let mut nonce = nonces.next();
+            let mut nonce = nonces.next(&ORDER);
             // Reveals only that a nonce was thrown away, never its value.
             let Some((x, y)) = multiply(&nonce, &Point::generator()).affine() else {
                 continue;
@@ -232,53 +232,6 @@ fn multiply(scalar: &Limbs, point: &Point) -> Point {
         };
     }
     out
-}
-
-/// RFC 6979 section 3.2 nonces, with HMAC-SHA-256.
-struct Nonces {
-    key: [u8; 32],
-    value: [u8; 32],
-}
-
-impl Nonces {
-    fn new(secret: &Limbs, hash: &Limbs) -> Nonces {
-        let mut nonces = Nonces { key: [0; 32], value: [1; 32] };
-        let mut seed = join(secret, hash);
-        nonces.mix(0, &seed);
-        nonces.mix(1, &seed);
-        wipe_bytes(&mut seed);
-        nonces
-    }
-
-    fn mix(&mut self, step: u8, seed: &[u8]) {
-        let mut data = Vec::with_capacity(33 + seed.len());
-        data.extend_from_slice(&self.value);
-        data.push(step);
-        data.extend_from_slice(seed);
-        self.key = hmac_sha256(&self.key, &data);
-        self.value = hmac_sha256(&self.key, &self.value);
-        wipe_bytes(&mut data);
-    }
-
-    /// The next candidate in range.
-    fn next(&mut self) -> Limbs {
-        loop {
-            self.value = hmac_sha256(&self.key, &self.value);
-            let found = scalar(&self.value);
-            // Step 3.2.h: ready for another candidate, if this one is refused.
-            self.mix(0, &[]);
-            if let Some(nonce) = found {
-                return nonce;
-            }
-        }
-    }
-}
-
-impl Drop for Nonces {
-    fn drop(&mut self) {
-        wipe_bytes(&mut self.key);
-        wipe_bytes(&mut self.value);
-    }
 }
 
 #[cfg(test)]
